@@ -48,7 +48,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def check(source):
+def check(source, auto_accept=False):
     source = source.resolve(strict=True)
     if not source.is_file() or source.stat().st_size > 64 * 1024 * 1024:
         raise ValueError('choose one regular file no larger than 64 MiB')
@@ -58,8 +58,11 @@ def check(source):
         destination = root / 'received'
         destination.mkdir()
         keys = root / 'keys'
-        args = engine.parse_args(['--loopback', '--port', '0', '--keys', str(keys),
-                                  '--outdir', str(destination), '--name', 'Local self-test'])
+        options = ['--loopback', '--port', '0', '--keys', str(keys),
+                   '--outdir', str(destination), '--name', 'Local self-test']
+        if auto_accept:
+            options.append('--auto-accept-offers')
+        args = engine.parse_args(options)
         events = Events()
         receiver = engine.Engine(args, events)
         worker = None
@@ -67,8 +70,15 @@ def check(source):
         try:
             receiver.start()
             events.wait('receiving')
+            if receiver.receiving.server.server_address[0] != '::1':
+                raise RuntimeError('loopback receiver is bound outside ::1')
             context = sender.client_context(str(keys))
             files = sender.outgoing([str(source)])
+            if auto_accept:
+                if receiver.incoming.upload_started(None, 'missing-offer', 0) is not None:
+                    raise RuntimeError('unoffered upload accepted')
+                if receiver.incoming.asked({}, '::1', lambda: False) is not None:
+                    raise RuntimeError('empty offer accepted')
 
             def deliver():
                 try:
@@ -80,7 +90,13 @@ def check(source):
             worker = threading.Thread(target=deliver, daemon=True)
             worker.start()
             request = events.wait('asked')
-            receiver.handle({'do': 'answer', 'id': request['id'], 'accept': True})
+            if request['waits'] == auto_accept:
+                raise RuntimeError('receiver reported the wrong confirmation mode')
+            if not auto_accept:
+                receiver.handle({'do': 'answer', 'id': request['id'], 'accept': True})
+            answer = events.wait('answered')
+            if answer['id'] != request['id'] or answer['how'] != 'accepted':
+                raise RuntimeError('offer did not receive the expected answer')
             stored = events.wait('stored')
             worker.join(timeout=30)
             if worker.is_alive() or outcome != [sender.SENT]:
@@ -93,7 +109,8 @@ def check(source):
                       'source_name': source.name, 'bytes': source.stat().st_size,
                       'source_sha256': original_hash, 'received_sha256': received_hash,
                       'matched': received_hash == original_hash,
-                      'confirmation_exercised': True, 'wireless_tested': False,
+                      'confirmation_exercised': not auto_accept,
+                      'auto_accept_exercised': auto_accept, 'wireless_tested': False,
                       'iphone_transfer_verified': False}
             if not report['matched']:
                 raise RuntimeError('received SHA-256 differs from source')
@@ -108,8 +125,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--auto-accept-offers', action='store_true')
     args = parser.parse_args()
-    report = check(args.source)
+    report = check(args.source, args.auto_accept_offers)
     text = json.dumps(report, indent=2, ensure_ascii=False)
     args.report.write_text(text + '\n', encoding='utf-8')
     print(text)

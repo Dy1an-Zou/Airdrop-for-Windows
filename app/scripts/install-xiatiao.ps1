@@ -42,7 +42,7 @@ function Test-Package([string]$Root) {
     Assert-NoLink $manifestFile
     $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
     if ($manifest.schema -ne 'xiatiao.runtime.v1') { throw '不支持的安装清单。' }
-    if ($manifest.PSObject.Properties['radioBackend'] -and $manifest.radioBackend -cne 'mt7925') { throw '此旧脚本仅供 MT7925 历史包使用。RTL8852CE 请使用对应的 0.2.4 Preview 安装器。' }
+    if ($manifest.PSObject.Properties['radioBackend'] -and $manifest.radioBackend -cne 'mt7925') { throw '此脚本仅适用于 MT7925。RTL8852CE 请使用对应的 0.2.5 预览版安装器。' }
     $expected = @{}
     foreach ($entry in $manifest.files.PSObject.Properties) {
         $path = Safe-Child $Root $entry.Name
@@ -126,7 +126,7 @@ try {
     $scheduler.Connect()
     $task = $scheduler.GetFolder('\').GetTask($taskName)
     $task.SetSecurityDescriptor("O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;$ownerSid)", 0)
-    New-Item -Path $runKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
     New-ItemProperty -LiteralPath $runKey -Name 'XiatiaoAirDrop' -PropertyType String -Value ('"' + $exe + '" --hidden') | Out-Null
     $runAdded = $true
     $shell = New-Object -ComObject WScript.Shell

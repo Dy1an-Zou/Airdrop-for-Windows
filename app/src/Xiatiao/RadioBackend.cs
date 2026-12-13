@@ -14,11 +14,11 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
     internal const string RealtekDriverSha = "ed0bc40efe1fa5d069ec9c42ab5f8181de9981b986aed710c92ebb5d615c23d7";
     internal const string RealtekClass = "{42c93386-3172-4834-9a73-d5dbe38443f8}";
     internal static readonly RadioBackend MediaTek = new("mt7925", "MT7925", RadioHost.SupportedHardware,
-        "winawdl_mt7925.exe", "Local radio initialized;", "6", "mt7925-transfer-runtime-r39",
+        "winawdl_mt7925.exe", "Local radio initialized;", "6", "mt7925-transfer-runtime-r40",
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["runtime/awdld.exe"] = "cc4cc3bdffb8ae3ed18dd9d7d7056fd1769ba1e55b9338619a2eb552d5f29130",
-            ["runtime/winawdl_mt7925.exe"] = "79e1bc7422c699cd6b0dfd378c9c910dc1d6d3654d748aa904e7232e9f880df2",
+            ["runtime/awdld.exe"] = "f0227d3345ca5ca4f564a531ddee2c2c6f512f88840057a2f23ae9f16e4a4d6a",
+            ["runtime/winawdl_mt7925.exe"] = "7dd05c8c66dc1c125f737e4b5c0e1bbbec3108896cc172dcf26be828e1b973e4",
             ["runtime/wintun.dll"] = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
             ["firmware/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin"] = "8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1",
             ["firmware/WIFI_RAM_CODE_MT7925_1_1.bin"] = "23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120",
@@ -51,7 +51,32 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
     internal string[] RadioArguments(string installFolder) => IsRealtek ? ["149", "--width", "80"] :
         ["--run", "--firmware", Path.Combine(installFolder, "firmware"), "--country", "00", "--channel", "6",
          "--power-half-dbm", "44", "--fixed-channel"];
-    internal string[] AwdlArguments => ["-c", Channel, "-r", "-s", "1", "-l"];
+    // MT7925: announce awdld's defaults (two spatial streams, short guard interval) so
+    // iPhones send faster, and send unicast data at 54 Mbit/s (the rebuilt awdld r40 -t).
+    // To go back to the r39 behaviour: ["-c", Channel, "-r", "-s", "1", "-l", "-t", "12"].
+    // The Realtek preview keeps its pinned winawdl 0.3.0 awdld, which has no -t.
+    internal string[] AwdlArguments => IsRealtek ? ["-c", Channel, "-r", "-s", "1", "-l"] :
+        ["-c", Channel, "-r", "-t", "54"];
+
+    internal static string? IndoorMacTarget()
+    {
+        // This machine-local opt-in records the operator-confirmed region and peer.
+        var path = Path.Combine(RadioHost.LogsFolder, "indoor-cn-peer.txt");
+        var file = new FileInfo(path);
+        if (!file.Exists || file.Length > 64) return null;
+        ProtectedFiles.CheckChain(path, RadioHost.LogsFolder);
+        var target = File.ReadAllText(path).Trim();
+        return Regex.IsMatch(target, @"\A[0-9a-f][02468ace](?::[0-9a-f]{2}){5}\z",
+            RegexOptions.CultureInvariant) ? target : null;
+    }
+
+    internal string[] ChannelArguments(string install, int channel) => channel == 149 && !IsRealtek
+        ? ["--run", "--firmware", Path.Combine(install, "firmware"), "--country", "CN",
+           "--environment", "1", "--channel", "149", "--power-half-dbm", "44", "--fixed-channel"]
+        : RadioArguments(install);
+
+    internal static bool PeerWindowUsable(int six, int high, bool compare) =>
+        six >= 0 && high > 0 && high <= 16 && six <= 16 - high && (!compare || high > six);
 
     internal static string ValidateRealtekInstance(string? value)
     {

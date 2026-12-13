@@ -44,6 +44,9 @@ PROGRESS_GAP_SECONDS = 0.1
 ASK_POLL_SECONDS = 0.25
 # A sender that neither leaves nor gets an answer is given up on after this.
 ASK_LONGEST_SECONDS = 300
+# Asks waiting for the owner at once; more are declined, so that a flood of
+# asks cannot fill the window with prompts or hold threads for minutes.
+MAX_WAITING_ASKS = 3
 # An accepted sender that uploads nothing is given up on after this.
 UPLOAD_DUE_SECONDS = 30
 BIND_RETRY_SECONDS = 5
@@ -77,7 +80,8 @@ class Settings:
         self.name = args.name
         self.model = args.model
         self.dest = args.dest
-        self.ask = args.ask
+        self.require_offer = args.auto_accept_offers
+        self.ask = args.ask and not self.require_offer
         self.port = args.port
         self.flags = args.flags
         self.max_receive_percent = args.max_receive_percent
@@ -124,11 +128,20 @@ class Incoming(receiver.Watcher):
 
     def _open(self, sender_name, model, files, links, waits):
         with self._lock:
+            if waits and len(self._waiting) >= MAX_WAITING_ASKS:
+                return None
             key = next(self._keys)
+            if waits:
+                self._waiting[key] = {'made': threading.Event(), 'accept': False}
         sizes = [file['size'] for file in files]
         total = sum(sizes) if sizes and None not in sizes else None
-        self.events.say('asked', id=key, sender=sender_name, model=model, files=files,
-                        links=links, total=total, waits=waits)
+        try:
+            self.events.say('asked', id=key, sender=sender_name, model=model, files=files,
+                            links=links, total=total, waits=waits)
+        except BaseException:
+            with self._lock:
+                self._waiting.pop(key, None)
+            raise
         return Accepted(key, total)
 
     def asked(self, ask, address, left):
@@ -136,8 +149,13 @@ class Incoming(receiver.Watcher):
         links = sum(1 for item in ask.get('Items') or [] if transfer.is_web_link(item)) \
             if 'links' in kinds else 0
         waits = self.settings.ask
+        files = announced_files(ask)
+        if self.settings.require_offer and not (files or links):
+            return None
         accepted = self._open(ask.get('SenderComputerName'), ask.get('SenderModelName'),
-                              announced_files(ask), links, waits)
+                              files, links, waits)
+        if accepted is None:
+            return None
         how = self._decision(accepted.key, left) if waits else 'accepted'
         self.events.say('answered', id=accepted.key, how=how)
         if how != 'accepted':
@@ -149,9 +167,8 @@ class Incoming(receiver.Watcher):
         return accepted
 
     def _decision(self, key, left):
-        slot = {'made': threading.Event(), 'accept': False}
         with self._lock:
-            self._waiting[key] = slot
+            slot = self._waiting[key]
         try:
             deadline = time.monotonic() + ASK_LONGEST_SECONDS
             while time.monotonic() < deadline:
@@ -173,20 +190,23 @@ class Incoming(receiver.Watcher):
         return bool(slot)
 
     def _overdue(self, accepted):
-        if not accepted.uploading:
+        with self._lock:
+            if accepted.uploading:
+                return
             accepted.uploading = True
-            self.events.say('lost', id=accepted.key, reason='nothing arrived')
+        self.events.say('lost', id=accepted.key, reason='nothing arrived')
 
     def upload_started(self, accepted, tid, total):
         if accepted is None:
             # Asking first means nothing comes in that was not asked about.
-            if self.settings.ask:
+            if self.settings.require_offer or self.settings.ask:
                 return None
             accepted = self._open(None, None, [], 0, False)
             self.events.say('answered', id=accepted.key, how='accepted')
-        elif accepted.uploading:
-            return None
-        accepted.uploading = True
+        with self._lock:
+            if accepted.uploading:
+                return None
+            accepted.uploading = True
         accepted.total = total or accepted.total
         accepted.folder = self.settings.dest
         self.events.say('incoming', id=accepted.key, done=0, total=accepted.total)
@@ -235,7 +255,9 @@ class Receiving:
             return True
         self.settings.interface_index = index
         try:
-            server = receiver.Receiver(self.settings.port, self.settings, self.watcher)
+            bind_address = LOOPBACK[0] if self.loopback else '::'
+            server = receiver.Receiver(self.settings.port, self.settings, self.watcher,
+                                       bind_address=bind_address)
         except OSError as error:
             held = error.errno == errno.EADDRINUSE
             self._say(False, 'port_held' if held else str(error))
@@ -706,8 +728,12 @@ def parse_args(argv):
     parser.add_argument('--model', type=receiver.valid_model, default=receiver.DEFAULT_MODEL)
     parser.add_argument('--outdir', dest='dest', type=receiver.valid_dir,
                         default=receiver.valid_dir('~/Downloads'))
-    parser.add_argument('--take-all', dest='ask', action='store_false',
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument('--take-all', dest='ask', action='store_false',
                         help='store what anyone sends without asking')
+    policy.add_argument('--auto-accept-offers', action='store_true',
+                        help='accept file and web link offers without a prompt; '
+                             'uploads still require an offer on the same connection')
     parser.add_argument('--max-receive-percent', type=receiver.valid_percent,
                         default=receiver.DEFAULT_MAX_RECEIVE_PERCENT)
     parser.add_argument('--iface', default=receiver.DEFAULT_INTERFACE)

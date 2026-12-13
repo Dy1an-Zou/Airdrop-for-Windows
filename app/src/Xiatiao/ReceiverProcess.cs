@@ -40,6 +40,7 @@ internal sealed class ReceiverProcess : IDisposable
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
           StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Path.Combine(root, "receiver") };
         foreach (var arg in new[] { "-B", "-u", Path.Combine(root, "receiver", "engine.py"), "--name", name, "--outdir", folder, "--keys", keys, "--iface", "awdl0", "--port", port.ToString() }) info.ArgumentList.Add(arg);
+        info.ArgumentList.Add("--auto-accept-offers");
         if (loopback) info.ArgumentList.Add("--loopback");
         info.Environment["PYTHONUTF8"] = "1";
         _stopping = false;

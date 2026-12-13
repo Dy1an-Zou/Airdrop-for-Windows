@@ -1,4 +1,22 @@
 {
+  "release_0_2_10": {
+    "version": "0.2.10",
+    "backend": "mt7925",
+    "desktop": "0.2.10",
+    "source_runtime": "mt7925-transfer-runtime-r40",
+    "receiver": "airdrop-transfer-engine-0.2.9",
+    "reused_binaries": {
+      "XiatiaoAirDrop.exe": "8c3b4c50e5cebc7ee4949dfd04da7bde60a10568c4541187eaef3bf4e8d6b29c",
+      "XiatiaoAirDrop.dll": "7cc32f58280f6d9f53ca4397931f9e0286bb8230f053c79f4682310143d6b3a8",
+      "runtime/awdld.exe": "f0227d3345ca5ca4f564a531ddee2c2c6f512f88840057a2f23ae9f16e4a4d6a",
+      "runtime/winawdl_mt7925.exe": "7dd05c8c66dc1c125f737e4b5c0e1bbbec3108896cc172dcf26be828e1b973e4",
+      "runtime/wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+    },
+    "source_layout": "Public source in source/. Existing public toolchain parameters and neutral test fixtures retained. See runtime-manifest.json for hashes of the distributed sources.",
+    "packaging": "The ZIP includes installation scripts. The 0.2.5 EXE installer is not used.",
+    "build_from_public_tree": false,
+    "prior_records": "The other fields of this document are historical. See release_0_2_10 and DEPENDENCIES.json for this release."
+  },
   "schema": "xiatiao.public-source-origin.v1",
   "frozen_archive_name": "native-corresponding-source-r39-r36.zip",
   "frozen_archive_sha256": "644a3a542ee61d3ee17cc3b26364df21ea69e81b34aea830ded80235a123d465",

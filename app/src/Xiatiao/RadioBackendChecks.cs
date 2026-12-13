@@ -38,6 +38,15 @@ internal static class RadioBackendChecks
             Expect(rtl.AwdlArguments.SequenceEqual(new[] { "-c", "149", "-r", "-s", "1", "-l" }));
             Expect(mt.RadioArguments(@"C:\Program Files\XiatiaoAirDrop").Contains("--fixed-channel"));
             Expect(mt.AwdlArguments[1] == "6" && !mt.Pins.ContainsKey("runtime/winawdl_radio.exe"));
+            Expect(mt.AwdlArguments.SequenceEqual(new[] { "-c", "6", "-r", "-t", "54" }));
+            Expect(mt.ChannelArguments("bin", 6).SequenceEqual(mt.RadioArguments("bin")));
+            Expect(mt.ChannelArguments("bin", 149).SequenceEqual(new[] { "--run", "--firmware", Path.Combine("bin", "firmware"), "--country", "CN", "--environment", "1", "--channel", "149", "--power-half-dbm", "44", "--fixed-channel" }));
+            Expect(rtl.ChannelArguments("bin", 149).SequenceEqual(rtl.RadioArguments("bin")));
+            Expect(RadioBackend.PeerWindowUsable(1, 2, true));
+            Expect(!RadioBackend.PeerWindowUsable(1, 1, true));
+            Expect(RadioBackend.PeerWindowUsable(1, 1, false));
+            Expect(!RadioBackend.PeerWindowUsable(1, 0, false));
+            Expect(!RadioBackend.PeerWindowUsable(15, 2, false));
             const string instance = @"PCI\VEN_10EC&DEV_C852&SUBSYS_12345678&REV_01\6&ABC&0&0020";
             Expect(RadioBackend.ValidateRealtekInstance(instance) == instance);
             foreach (var bad in new[] { instance.Replace("C852", "B852"), instance.Replace("10EC", "14C3"), instance + "'", instance + "\\other", instance.Replace("12345678", "1234"), @"PCI\VEN_10EC&DEV_C852" })

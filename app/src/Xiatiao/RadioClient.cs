@@ -11,15 +11,14 @@ using Microsoft.Win32.SafeHandles;
 namespace Winawdl.Xiatiao;
 
 /// <summary>The unelevated UI talks only to the installed, same-user radio task.</summary>
-public sealed class RadioClient : IDisposable
+public sealed class RadioClient : IRadioControl
 {
     public const string TaskName = "XiatiaoAirDrop-Radio";
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
-    private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
-    private bool _disposed;
+    private volatile bool _disposed;
     private volatile bool _requested;
     private volatile bool _radioMayBeRunning;
     public event Action<string, string>? StateChanged;
@@ -34,14 +33,20 @@ public sealed class RadioClient : IDisposable
         ReportStarting("正在连接无线助手…");
         try
         {
-            await EnsureConnectedAsync();
-            ReportStarting("正在提交无线连接开启请求…");
-            await SendRequestedAsync();
+            await _connectionGate.WaitAsync(_lifetime.Token);
+            try
+            {
+                if (!_requested) return;
+                await EnsureConnectedLockedAsync();
+                ReportStarting("正在提交无线连接开启请求…");
+                await SendRequestedLockedAsync();
+            }
+            finally { _connectionGate.Release(); }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-            InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
+            InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException or ArgumentException)
         {
-            StateChanged?.Invoke("error", "无线助手未启动：" + error.Message);
+            if (_requested && !_disposed) StateChanged?.Invoke("error", "无线助手未启动：" + error.Message);
         }
         catch (OperationCanceledException) { }
     }
@@ -58,51 +63,49 @@ public sealed class RadioClient : IDisposable
             await _connectionGate.WaitAsync(_lifetime.Token);
             try
             {
-                if (_pipe is not { IsConnected: true } || _writer is null)
+                if (_requested) return;
+                if ((_pipe is not { IsConnected: true } || _writer is null) && !_radioMayBeRunning)
                 {
-                    StateChanged?.Invoke(_radioMayBeRunning ? "error" : "off", _radioMayBeRunning ?
-                        "无线助手未连接，无法确认无线已关闭" : "AirDrop 已关闭");
+                    StateChanged?.Invoke("off", "AirDrop 已关闭");
                     return;
                 }
-                await SendRequestedAsync();
+                // A STOP on a replacement connection makes the host verify the old
+                // session's device, adapter and rules before acknowledging shutdown.
+                await EnsureConnectedLockedAsync();
+                await SendRequestedLockedAsync();
             }
             finally { _connectionGate.Release(); }
         }
-        catch (Exception error) when (error is IOException or InvalidOperationException)
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception or TimeoutException or ArgumentException)
         {
-            StateChanged?.Invoke("error", "关闭请求未确认：" + error.Message);
+            if (!_requested && !_disposed) StateChanged?.Invoke("error", "关闭请求未确认：" + error.Message);
         }
         catch (OperationCanceledException) { }
     }
 
-    private async Task EnsureConnectedAsync()
+    private async Task EnsureConnectedLockedAsync()
     {
-        await _connectionGate.WaitAsync(_lifetime.Token);
+        if (_pipe is { IsConnected: true } && _writer is not null) return;
+        _pipe?.Dispose();
+        _pipe = null;
+        _writer = null;
         try
         {
-            if (_pipe is { IsConnected: true } && _writer is not null) return;
             ReportStarting("正在检查软件安装位置…");
             RadioHost.ValidateInstalledLocation();
             ReportStarting("正在连接无线助手…");
             if (!await ConnectAsync(200))
             {
                 ReportStarting("正在启动无线助手…");
-                var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
-                {
-                    UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardOutput = true, RedirectStandardError = true,
-                };
-                foreach (var item in new[] { "/Run", "/TN", TaskName }) info.ArgumentList.Add(item);
-                using var task = Process.Start(info) ?? throw new IOException("无法启动已安装的无线助手任务");
-                var output = task.StandardOutput.ReadToEndAsync();
-                var errors = task.StandardError.ReadToEndAsync();
-                await task.WaitForExitAsync(_lifetime.Token).WaitAsync(TimeSpan.FromSeconds(10), _lifetime.Token);
-                await output;
-                var reason = (await errors).Trim();
-                if (task.ExitCode != 0)
-                    throw new IOException(reason.Length > 0 ? reason : "请先完成 Airdrop for Windows 安装");
+                await RunInstalledTaskAsync();
                 ReportStarting("正在等待无线助手完成启动检查…");
-                if (!await ConnectAsync(12000)) throw new IOException("无线助手没有响应，请查看诊断日志");
+                if (!await ConnectAsync(6000))
+                {
+                    // Task Scheduler ignores /Run while the old helper finishes cleanup.
+                    await RunInstalledTaskAsync();
+                    if (!await ConnectAsync(12000)) throw new IOException("无线助手没有响应，请查看诊断日志");
+                }
             }
             ReportStarting("正在核对无线助手连接…");
             var pipe = _pipe!;
@@ -123,7 +126,6 @@ public sealed class RadioClient : IDisposable
             _writer = null;
             throw;
         }
-        finally { _connectionGate.Release(); }
     }
 
     private void ReportStarting(string detail)
@@ -131,6 +133,24 @@ public sealed class RadioClient : IDisposable
         // Connection checks can finish after STOP has been requested. A progress
         // label must not replace that newer intent with a starting state.
         if (_requested) StateChanged?.Invoke("starting", detail);
+    }
+
+    private async Task RunInstalledTaskAsync()
+    {
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        foreach (var item in new[] { "/Run", "/TN", TaskName }) info.ArgumentList.Add(item);
+        using var task = Process.Start(info) ?? throw new IOException("无法启动已安装的无线助手任务");
+        var output = task.StandardOutput.ReadToEndAsync();
+        var errors = task.StandardError.ReadToEndAsync();
+        await task.WaitForExitAsync(_lifetime.Token).WaitAsync(TimeSpan.FromSeconds(10), _lifetime.Token);
+        await output;
+        var reason = (await errors).Trim();
+        if (task.ExitCode != 0)
+            throw new IOException(reason.Length > 0 ? reason : "请先完成 Airdrop for Windows 安装");
     }
 
     private async Task<bool> ConnectAsync(int milliseconds)
@@ -147,12 +167,11 @@ public sealed class RadioClient : IDisposable
         catch { next.Dispose(); throw; }
     }
 
-    private async Task SendRequestedAsync()
+    private async Task SendRequestedLockedAsync()
     {
-        await _writeGate.WaitAsync(_lifetime.Token);
+        var writer = _writer ?? throw new IOException("无线助手已断开");
         try
         {
-            var writer = _writer ?? throw new IOException("无线助手已断开");
             // Read the latest user intent only after acquiring the write gate;
             // a queued START must never overtake a later STOP request.
             var command = _requested ? "start" : "stop";
@@ -160,36 +179,55 @@ public sealed class RadioClient : IDisposable
             await writer.WriteLineAsync(JsonSerializer.Serialize(new { command }).AsMemory(), _lifetime.Token);
             await writer.FlushAsync(_lifetime.Token);
         }
-        finally { _writeGate.Release(); }
+        catch
+        {
+            _pipe?.Dispose();
+            _pipe = null;
+            _writer = null;
+            throw;
+        }
     }
 
     private async Task ReadAsync(NamedPipeClientStream pipe)
     {
+        var failure = "无线助手连接已结束；接收已暂停";
         try
         {
             using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
-            while (await RadioProtocol.ReadLineAsync(reader, _lifetime.Token) is { } line)
+            while (await RadioProtocol.ReadLineAsync(reader, _lifetime.Token, RadioProtocol.MaxStateLength) is { } line)
             {
+                if (_disposed || !ReferenceEquals(_pipe, pipe)) return;
                 using var document = JsonDocument.Parse(line);
                 var state = document.RootElement.GetProperty("state").GetString() ?? "error";
                 if (state is not ("off" or "starting" or "on" or "stopping" or "error"))
                     throw new IOException("无线助手返回了无效状态");
                 var detail = document.RootElement.GetProperty("detail").GetString() ?? "";
                 // Server progress cannot undo a newer user request to stop.
+                if (!_requested && state is ("on" or "starting")) continue;
                 if (state == "off") _radioMayBeRunning = false;
                 StateChanged?.Invoke(state, detail);
             }
-            if (!_disposed) StateChanged?.Invoke("error", "无线助手连接已结束；接收已暂停");
         }
         catch (Exception error) when (error is IOException or InvalidDataException or JsonException or InvalidOperationException or
             KeyNotFoundException or OperationCanceledException or ObjectDisposedException)
         {
-            if (!_disposed) StateChanged?.Invoke("error", "无线助手连接中断：" + error.Message);
+            failure = "无线助手连接中断：" + error.Message;
         }
         finally
         {
-            if (ReferenceEquals(_pipe, pipe)) { _pipe = null; _writer = null; }
             pipe.Dispose();
+            await _connectionGate.WaitAsync();
+            try
+            {
+                if (ReferenceEquals(_pipe, pipe))
+                {
+                    _pipe = null;
+                    _writer = null;
+                    if (!_disposed && (_requested || _radioMayBeRunning))
+                        StateChanged?.Invoke("disconnected", failure);
+                }
+            }
+            finally { _connectionGate.Release(); }
         }
     }
 
@@ -209,6 +247,7 @@ public sealed class RadioClient : IDisposable
 
 internal static class RadioProtocol
 {
+    internal const int MaxStateLength = 8192;
     internal static string ParseCommand(string line)
     {
         if (line.Length > 1024) throw new InvalidDataException("命令过长");
@@ -221,14 +260,14 @@ internal static class RadioProtocol
         return value.GetString()!;
     }
 
-    internal static async Task<string?> ReadLineAsync(StreamReader reader, CancellationToken cancellation)
+    internal static async Task<string?> ReadLineAsync(StreamReader reader, CancellationToken cancellation, int maxLength = 1024)
     {
         var text = new StringBuilder();
         var one = new char[1];
         while (await reader.ReadAsync(one.AsMemory(), cancellation) != 0)
         {
             if (one[0] == '\n') return text.ToString().TrimEnd('\r');
-            if (text.Length >= 1024) throw new InvalidDataException("助手消息超出长度限制");
+            if (text.Length >= maxLength) throw new InvalidDataException("助手消息超出长度限制");
             text.Append(one[0]);
         }
         if (text.Length != 0) throw new InvalidDataException("助手消息不完整");

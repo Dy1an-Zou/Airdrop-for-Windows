@@ -10,20 +10,33 @@ using Microsoft.Win32;
 
 namespace Winawdl.Xiatiao;
 
+internal interface IRadioControl : IDisposable
+{
+    event Action<string, string>? StateChanged;
+    Task StartAsync();
+    Task StopAsync();
+}
+
 public sealed class AppController : Observable, IDisposable
 {
     private readonly Dispatcher _ui;
     private readonly string _data;
     private readonly bool _preview;
     private readonly Preferences _settings;
-    private readonly RadioClient _radio = new();
+    private readonly IRadioControl _radio;
     private ReceiverProcess? _receiver;
     private readonly HashSet<string> _receiveFolders = new(StringComparer.OrdinalIgnoreCase);
-    private bool _enabled, _busy, _disposed, _faultCleanup, _detailIsLiteral;
+    private bool _enabled, _busy, _disposed, _faultCleanup, _shuttingDown, _detailIsLiteral;
+    private bool _receiverWasReady, _automaticRetryUsed;
+    private int _intentVersion;
+    private bool _recovering;
     private string _name, _status = "AirDrop 已关闭", _detail = "打开后，附近的 Apple 设备可以向你发送文件。", _error = "";
     private object[]? _errorArguments;
-    private TaskCompletionSource? _radioStopped;
+    private TaskCompletionSource<bool>? _radioStopped;
+    private Task<bool>? _stopping;
     public event Action<string, string>? Notification;
+    public event Action? ReceiveAccepted;
+    public event Action? FilesReceived;
     public ObservableCollection<ReceivedItem> Files { get; } = new();
     public ObservableCollection<TransferItem> Pending { get; } = new();
     public SenderController Sender { get; }
@@ -75,14 +88,13 @@ public sealed class AppController : Observable, IDisposable
     public ICommand OpenFolderCommand { get; }
     public ICommand OpenFileCommand { get; }
     public ICommand ShowFileCommand { get; }
-    public ICommand AcceptCommand { get; }
-    public ICommand DeclineCommand { get; }
     public ICommand ClearHistoryCommand { get; }
     public ICommand OpenNoticesCommand { get; }
 
-    public AppController(bool preview = false, string? dataRoot = null)
+    public AppController(bool preview = false, string? dataRoot = null) : this(preview, dataRoot, new RadioClient()) { }
+    internal AppController(bool preview, string? dataRoot, IRadioControl radio)
     {
-        _ui = Dispatcher.CurrentDispatcher; _preview = preview; _data = dataRoot ?? Store.Root;
+        _ui = Dispatcher.CurrentDispatcher; _preview = preview; _data = dataRoot ?? Store.Root; _radio = radio;
         _settings = preview ? new() : Store.Read(Path.Combine(_data, "settings.json"), new Preferences());
         _settings.Language = L.Normalize(_settings.Language);
         if (!preview) L.SetLanguage(_settings.Language);
@@ -107,8 +119,6 @@ public sealed class AppController : Observable, IDisposable
         OpenFolderCommand = new ActionCommand(_ => Protect(() => { Directory.CreateDirectory(SaveFolder); Open(SaveFolder); }));
         OpenFileCommand = new ActionCommand(item => Protect(() => OpenItem(item, false)));
         ShowFileCommand = new ActionCommand(item => Protect(() => OpenItem(item, true)));
-        AcceptCommand = new ActionCommand(item => Answer(item, true));
-        DeclineCommand = new ActionCommand(item => Answer(item, false));
         ClearHistoryCommand = new ActionCommand(_ => Protect(() => { Files.Clear(); SaveHistory(); }));
         OpenNoticesCommand = new ActionCommand(_ => Protect(() => Open(Path.Combine(AppContext.BaseDirectory, "licenses", "THIRD-PARTY-NOTICES.md"))));
         _radio.StateChanged += (state, detail) => Dispatch(() => RadioState(state, detail));
@@ -138,7 +148,7 @@ public sealed class AppController : Observable, IDisposable
     }
     private void BrowseFolder()
     {
-        if (Pending.Count != 0) throw new IOException("请先完成或拒绝当前来件，再更换储存位置。");
+        if (Pending.Count != 0) throw new IOException("请等当前来件传输结束，再更换储存位置。");
         var picker = new OpenFolderDialog { Title = L.T("选择 AirDrop 文件储存位置"), InitialDirectory = Directory.Exists(SaveFolder) ? SaveFolder : "" };
         if (picker.ShowDialog() != true) return;
         var chosen = Path.GetFullPath(picker.FolderName);
@@ -148,13 +158,6 @@ public sealed class AppController : Observable, IDisposable
         _receiver?.Send(new { @do = "set", folder = chosen });
         _settings.Folder = chosen; _receiveFolders.Add(chosen); Save(); Changed(nameof(SaveFolder)); ClearError();
     }
-    private void Answer(object? item, bool accept) => Protect(() =>
-    {
-        if (item is not TransferItem transfer || !Pending.Contains(transfer) || !transfer.IsWaiting) return;
-        if (_receiver is null) throw new IOException("接收服务已关闭");
-        _receiver.Send(new { @do = "answer", id = transfer.Id, accept });
-        transfer.Update(accept ? "已接收，等待发送端传输…" : "已拒绝", transferring: accept);
-    });
     private void OpenItem(object? item, bool reveal)
     {
         if (item is not ReceivedItem file || !Files.Contains(file)) return;
@@ -175,53 +178,129 @@ public sealed class AppController : Observable, IDisposable
     private static void Open(string path) => Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
     public async Task SetEnabledAsync(bool enabled)
     {
-        if ((_busy && enabled) || _disposed) return;
-        _enabled = enabled; _settings.Enabled = enabled; _busy = true; _faultCleanup = false; ClearError(); NotifyState();
+        if ((_busy && enabled) || _disposed || _shuttingDown) return;
+        var intent = ++_intentVersion;
+        _enabled = enabled; _busy = true; _recovering = false; _receiverWasReady = false; NotifyState();
         try
         {
-            Save();
+            if (_settings.Enabled != enabled) { _settings.Enabled = enabled; Save(); }
             if (_preview) { _busy = false; Status(enabled ? "接收已开启" : "AirDrop 已关闭", "预览模式"); NotifyState(); return; }
-            if (enabled) { Status("正在开启…", "正在准备无线连接和接收服务。"); await _radio.StartAsync(); }
+            if (enabled)
+            {
+                // Finish the previous STOP before submitting a new START on the same connection.
+                if (_stopping is { IsCompleted: false } previous) await previous;
+                if (intent != _intentVersion || !_enabled || _shuttingDown || _disposed) return;
+                _automaticRetryUsed = false; _faultCleanup = false; ClearError();
+                Status("正在开启…", "正在准备无线连接和接收服务。"); await _radio.StartAsync();
+            }
             else
             {
                 Status("正在关闭…", "正在结束文件传输并关闭无线连接。"); Sender.SetReady(false);
-                if (_receiver is not null) { await _receiver.StopAsync(); _receiver = null; }
-                Pending.Clear(); _radioStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                await _radio.StopAsync();
+                await StopReceiverAndRadioAsync();
             }
         }
-        catch (Exception e) { Error(e.Message); _busy = false; _enabled = false; NotifyState(); }
+        catch (Exception e) { RadioFault(e.Message); }
     }
     private void RadioState(string state, string detail)
     {
         if (_disposed) return;
         if (state == "on")
         {
-            if (!_enabled) { _ = _radio.StopAsync(); return; }
+            if (!_enabled || _faultCleanup || _shuttingDown || _radioStopped is not null) return;
             try
             {
                 if (_receiver is null)
                 {
                     var receiver = new ReceiverProcess(); _receiver = receiver;
                     receiver.Event += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) HandleEvent(message); });
-                    receiver.Failed += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) { Error(message); _busy = false; _enabled = false; NotifyState(); _ = StopFailedAsync(); } });
+                    receiver.Failed += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) RadioFault(message); });
                     _receiveFolders.Clear(); _receiveFolders.Add(Path.GetFullPath(SaveFolder));
                     receiver.Start(_settings.Name, SaveFolder, _data);
                     Status("正在开启…", "无线连接已就绪，正在启动接收服务。");
                 }
             }
-            catch (Exception e) { _busy = false; _enabled = false; Error(e.Message); NotifyState(); _ = StopFailedAsync(); }
+            catch (Exception e) { RadioFault(e.Message); }
         }
-        else if (state == "off") { _busy = false; _enabled = false; Sender.SetReady(false); Status("AirDrop 已关闭", detail); NotifyState(); _radioStopped?.TrySetResult(); }
-        else if (state == "error") { _busy = false; _enabled = false; Sender.SetReady(false); Error(detail); NotifyState(); _radioStopped?.TrySetException(new IOException(detail)); if (!_faultCleanup) _ = StopFailedAsync(); }
-        else { _busy = true; Status(state == "starting" ? "正在开启…" : "正在关闭…", detail); NotifyState(); }
+        else if (state == "off")
+        {
+            TakeStopReply()?.TrySetResult(true);
+            if (_enabled) return; // A STOP reply cannot revoke a newer switch-on request.
+            _busy = false; Sender.SetReady(false); Status("AirDrop 已关闭", detail); NotifyState();
+        }
+        else if (state == "disconnected" && _enabled && _receiverWasReady && !_automaticRetryUsed && !_shuttingDown)
+        {
+            _receiverWasReady = false; _automaticRetryUsed = true; _recovering = true; _faultCleanup = true;
+            _busy = true; Sender.SetReady(false); Error(detail);
+            Status("正在恢复无线连接…", "正在确认旧连接已关闭，然后重新开启接收。"); NotifyState();
+            _ = RecoverConnectionAsync(_intentVersion);
+        }
+        else if (state is "error" or "disconnected") RadioFault(detail);
+        else if (!_faultCleanup && ((state == "starting" && _enabled) || (state == "stopping" && !_enabled)))
+        {
+            _busy = true; Status(state == "starting" ? "正在开启…" : "正在关闭…", detail); NotifyState();
+        }
     }
-    private async Task StopFailedAsync()
+    private async Task RecoverConnectionAsync(int intent)
     {
-        if (_faultCleanup) return;
-        _faultCleanup = true; Sender.SetReady(false);
-        if (_receiver is { } receiver) { _receiver = null; await receiver.StopAsync(); }
-        await _radio.StopAsync();
+        try
+        {
+            var confirmed = await StopReceiverAndRadioAsync();
+            if (intent != _intentVersion || !_enabled || _disposed || _shuttingDown) return;
+            if (!confirmed) { RadioFault(_error); return; }
+            _faultCleanup = false;
+            await _radio.StartAsync();
+        }
+        catch (Exception error)
+        {
+            if (intent == _intentVersion && !_disposed && !_shuttingDown) RadioFault(error.Message);
+        }
+    }
+    private TaskCompletionSource<bool>? TakeStopReply()
+    {
+        var pending = _radioStopped;
+        _radioStopped = null;
+        return pending;
+    }
+    private void RadioFault(string detail, bool requestCleanup = true)
+    {
+        var pending = TakeStopReply();
+        pending?.TrySetResult(false);
+        if (pending is not null && _enabled) return; // A retry is waiting for this STOP reply.
+        var first = !_faultCleanup;
+        if (first && !_recovering) Error(detail);
+        _recovering = false; _receiverWasReady = false; _faultCleanup = true;
+        _enabled = false; _busy = false; Sender.SetReady(false);
+        Status("AirDrop 已暂停", "无线状态未经确认。可以重新开启 AirDrop 或退出程序。"); NotifyState();
+        if (first && requestCleanup && pending is null && !_shuttingDown) _ = StopReceiverAndRadioAsync();
+    }
+    private Task<bool> StopReceiverAndRadioAsync()
+    {
+        if (_stopping is { IsCompleted: false }) return _stopping;
+        return _stopping = StopCoreAsync();
+    }
+    private async Task<bool> StopCoreAsync()
+    {
+        var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            if (_receiver is { } receiver) { _receiver = null; await receiver.StopAsync(); }
+            Pending.Clear();
+            var timeout = TimeSpan.FromSeconds(30);
+            _radioStopped = stopped;
+            await _radio.StopAsync().WaitAsync(timeout);
+            return await stopped.Task.WaitAsync(timeout);
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException)
+        {
+            if (!stopped.Task.IsCompleted)
+                RadioFault(error is TimeoutException ? "无线助手未及时确认关闭" : error.Message, requestCleanup: false);
+            return false;
+        }
+        finally
+        {
+            if (ReferenceEquals(_radioStopped, stopped)) _radioStopped = null;
+            stopped.TrySetResult(false);
+        }
     }
     internal void HandleEvent(JsonElement message)
     {
@@ -232,33 +311,53 @@ public sealed class AppController : Observable, IDisposable
             switch (type)
             {
                 case "receiving":
-                    if (message.GetProperty("on").GetBoolean()) { _busy = false; Sender.SetReady(true); Status("AirDrop 已开启", "附近设备可以向「" + _settings.Name + "」发送文件，也可点击“发送文件”。"); NotifyState(); }
-                    else if (_enabled) { Sender.SetReady(false); Status("等待无线连接", Text(message, "reason")); }
+                    if (!_enabled || _faultCleanup || _shuttingDown) break;
+                    if (message.GetProperty("on").GetBoolean())
+                    {
+                        _receiverWasReady = true;
+                        if (_recovering) { _recovering = false; ClearError(); }
+                        _busy = false; Sender.SetReady(true); Status("AirDrop 已开启", "附近设备可以向「" + _settings.Name + "」发送文件，也可点击“发送文件”。"); NotifyState();
+                    }
+                    else { Sender.SetReady(false); Status("等待无线连接", Text(message, "reason")); }
                     break;
                 case "asked":
+                    if (id.Length == 0 || item is not null) break;
                     var files = message.TryGetProperty("files", out var list) ? list.EnumerateArray().Select(x => Text(x, "name")).ToArray() : Array.Empty<string>();
                     var incoming = new TransferItem { Id = id, Sender = Text(message, "sender"), Description = files.Length == 1 ? files[0] : "", FileCount = files.Length == 1 ? null : files.Length };
-                    Pending.Add(incoming); Notify("有文件要传给你", L.F("{0}：{1}。点击打开并确认接收。", incoming.Sender, incoming.Description)); break;
+                    Pending.Add(incoming); break;
                 case "answered":
-                    if (Text(message, "how") == "accepted") item?.Update("等待发送端传输…", transferring: true);
-                    else if (item is not null) { Pending.Remove(item); Status(_enabled ? "接收已开启" : "AirDrop 已关闭", "本次请求已结束。"); } break;
+                    if (item is null) break;
+                    if (Text(message, "how") == "accepted")
+                    {
+                        if (item.IsTransferring) break;
+                        item.Update("等待发送端传输…", transferring: true);
+                        ReceiveAccepted?.Invoke();
+                    }
+                    else { Pending.Remove(item); Status(_enabled ? "接收已开启" : "AirDrop 已关闭", "本次请求已结束。"); }
+                    break;
                 case "incoming":
                     Status("正在接收文件", item?.SourceDescription ?? "文件传输中…", detailIsLiteral: item is { FileCount: null });
                     var done = message.TryGetProperty("done", out var d) && d.TryGetDouble(out var dv) ? dv : 0;
                     var total = message.TryGetProperty("total", out var t) && t.TryGetDouble(out var tv) ? tv : 0;
                     item?.Update(total > 0 ? $"正在接收 · {Math.Min(100, done * 100 / total):0}%" : "正在接收…", transferring: true, progress: total > 0 ? done * 100 / total : 0); break;
                 case "stored":
+                    if (item is null) break;
+                    Pending.Remove(item);
                     var folder = Path.GetFullPath(Text(message, "folder"));
                     if (!_receiveFolders.Contains(folder) && !_preview) throw new IOException("接收文件目录与当前设置不一致");
+                    var records = new List<ReceivedItem>();
                     foreach (var entry in message.GetProperty("names").EnumerateArray())
                     {
                         var path = Store.ReceivedPath(folder, entry.GetString() ?? ""); var file = new FileInfo(path);
                         if (!file.Exists) throw new IOException("接收服务报告完成，但文件未找到");
-                        var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = DateTimeOffset.Now }; record.LoadThumbnail(); Files.Insert(0, record);
+                        var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = DateTimeOffset.Now };
+                        record.LoadThumbnail(); records.Add(record);
                     }
-                    SaveHistory(); if (item is not null) Pending.Remove(item);
+                    if (records.Count == 0) break;
+                    foreach (var record in records) Files.Insert(0, record);
+                    SaveHistory();
                     Status("接收已开启", "文件已收到，可以继续发送。");
-                    Notify("文件已收到", L.F("已储存到「{0}」。", folder)); break;
+                    FilesReceived?.Invoke(); break;
                 case "lost": if (item is not null) Pending.Remove(item); Error("本次传输中断：" + Text(message, "reason")); break;
                 case "fatal": case "error": Error("接收服务：" + Text(message, "detail", Text(message, "reason"))); break;
             }
@@ -302,16 +401,15 @@ public sealed class AppController : Observable, IDisposable
             Changed(nameof(FileCountText));
         }
     }
-    public async Task ShutdownAsync()
+    public async Task<bool> ShutdownAsync()
     {
-        if (_disposed) return;
+        if (_disposed) throw new ObjectDisposedException(nameof(AppController));
+        if (Sender.IsSending || Pending.Count != 0) throw new InvalidOperationException("请等当前文件传输结束后再退出。");
+        _shuttingDown = true;
+        _intentVersion++;
         _enabled = false; _busy = true; Sender.SetReady(false); NotifyState();
-        if (_receiver is { } receiver) { _receiver = null; await receiver.StopAsync(); }
-        if (!_preview)
-        {
-            _radioStopped = new(TaskCreationOptions.RunContinuationsAsynchronously); await _radio.StopAsync();
-            await _radioStopped.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        }
+        try { return _preview || await StopReceiverAndRadioAsync(); }
+        catch { _shuttingDown = false; _busy = false; NotifyState(); throw; }
     }
     public void Dispose() { _disposed = true; L.Changed -= LanguageChanged; _receiver?.Dispose(); _radio.Dispose(); }
 }

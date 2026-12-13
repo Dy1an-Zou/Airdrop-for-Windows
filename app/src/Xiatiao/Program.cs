@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 using System.Diagnostics;
 using System.IO;
+using System.Media;
 using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
@@ -42,7 +43,30 @@ internal static class Program
         using var icon = new System.Drawing.Icon(Path.Combine(AppContext.BaseDirectory, "assets", "xiatiao-airdrop.ico"));
         using var tray = new Forms.NotifyIcon { Icon = icon, Text = "Airdrop for Windows", Visible = true };
         var closing = false;
-        void Show() { window.Show(); window.WindowState = WindowState.Normal; window.Activate(); }
+        void Show()
+        {
+            window.Show();
+            if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+            if (!window.Activate() && !window.Topmost)
+            {
+                // Windows may reserve keyboard focus for the foreground application.
+                window.Topmost = true;
+                window.Topmost = false;
+            }
+        }
+        using var inviteSound = new SoundPlayer(Path.Combine(AppContext.BaseDirectory, "assets", "airdrop_invite.wav"));
+        model.ReceiveAccepted += () =>
+        {
+            try { inviteSound.Load(); inviteSound.Play(); }
+            catch (Exception error) when (error is IOException or TimeoutException or InvalidOperationException)
+            { Trace.TraceWarning("AirDrop invitation sound: {0}", error.Message); }
+        };
+        model.FilesReceived += () =>
+        {
+            if (closing) return;
+            Show();
+            window.FileList.ScrollIntoView(model.Files[0]);
+        };
         var menu = new Forms.ContextMenuStrip();
         var open = menu.Items.Add(L.T("打开 Airdrop for Windows"), null, (_, _) => Show());
         var toggle = new Forms.ToolStripMenuItem(L.T("开启 AirDrop"));
@@ -63,11 +87,15 @@ internal static class Program
         async void Exit()
         {
             if (closing) return; closing = true; quit.Enabled = false;
-            try { await model.ShutdownAsync(); tray.Visible = false; app.Shutdown(); }
+            try
+            {
+                if (!await model.ShutdownAsync()) Trace.TraceWarning("Exiting without a confirmed radio shutdown.");
+                tray.Visible = false; app.Shutdown();
+            }
             catch (Exception error)
             {
                 closing = false; quit.Enabled = true;
-                tray.ShowBalloonTip(8000, L.T("无线连接还未确认关闭"), L.F("{0}。请稍后再退出。", L.Error(error.Message)), Forms.ToolTipIcon.Warning);
+                tray.ShowBalloonTip(8000, L.T("操作未完成"), L.Error(error.Message), Forms.ToolTipIcon.Warning);
             }
         }
         quit.Click += (_, _) => Exit();

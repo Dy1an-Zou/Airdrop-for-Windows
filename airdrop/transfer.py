@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -43,6 +44,7 @@ MAX_CHUNK_LINE_BYTES = 128
 MAX_TRAILER_BYTES = 8 * KIB
 MAX_CONCURRENT_UPLOADS = 2
 UPLOAD_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_UPLOADS)
+PUBLISH_LOCK = threading.Lock()
 MAX_NAME_UNITS = 255
 MAX_NAME_ATTEMPTS = 10000
 LIVE_PHOTO_FOLDER_SUFFIX = '.pvt'
@@ -648,3 +650,291 @@ def store_link(url, dest):
         f.write(f'[InternetShortcut]\r\nURL={url}\r\n'.encode())
     mark_as_downloaded(os.path.join(dest, name))
     return name
+
+
+class StreamExtractor:
+    """Decodes an upload (gzip, or DVZip blocks, around a CPIO archive) and
+    stores its regular files while the body arrives. Nothing is staged on
+    disk first, so the files are ready as soon as the last byte is in, and
+    each byte is written once. Used as the target of read_request_body."""
+
+    def __init__(self, dest, byte_limit, on_progress=None, on_complete=None):
+        self.dest = dest
+        self.byte_limit = byte_limit
+        self.on_progress = on_progress
+        self.on_complete = on_complete
+        self.budget = ExtractionBudget(byte_limit)
+        self._staged = []
+        self.decoded = 0    # bytes of the archive so far
+        self.wire = 0
+        self._framing = None
+        self._held = b''
+        self._inflater = None
+        self._gzip_done = False
+        self._block_left = 0
+        self._block_stored = False
+        # CPIO state
+        self._layout = None
+        self._want = cpio.MAGIC_BYTES
+        self._buf = bytearray()
+        self._stage = self._on_magic
+        self._skip = 0
+        self._pending = None
+        self._entry_left = 0
+        self._data_pad = 0
+        self._output = None
+        self._sink = None
+        self._header = None
+        self._trailer_seen = False
+        self._said_complete = False
+
+    @property
+    def complete(self):
+        """The archive's trailer and the zeros after it are all here."""
+        return (self._trailer_seen and self.decoded % cpio.RECORD_BYTES == 0
+                and self._block_left == 0 and not self._held and self._output is None)
+
+    def write(self, data):
+        size = len(data)
+        self.wire += size
+        if self._framing is None:
+            self._held += data
+            if len(self._held) < 2:
+                return size
+            data, self._held = self._held, b''
+            if data[:2] == b'\x1f\x8b':
+                self._framing = 'gzip'
+                self._inflater = zlib.decompressobj(zlib.MAX_WBITS | 16)
+            else:
+                self._framing = 'dvzip'
+        if self._framing == 'gzip':
+            self._gzip(data)
+        else:
+            self._dvzip(data)
+        if self.on_progress:
+            self.on_progress(self.decoded)
+        if not self._said_complete and self.complete:
+            self._said_complete = True
+            if self.on_complete:
+                self.on_complete()
+        return size
+
+    def finish(self):
+        """The stored names, once the body has ended; raises if the archive
+        is not whole."""
+        if self._framing is None:
+            raise ValueError('empty upload')
+        if self._framing == 'gzip' and not self._gzip_done:
+            self._archive(self._inflater.flush())
+            if not self._inflater.eof:
+                raise ValueError('truncated gzip body')
+        if self._block_left or self._held:
+            raise ValueError('truncated DVZip block')
+        if not self._trailer_seen or self._output is not None:
+            raise cpio.CpioError('truncated archive: no trailer')
+        # All members and the enclosing compressor have now been validated.
+        # Only completed files ever acquire a user-visible final name.
+        written = []
+        live_numbers = {}
+        with PUBLISH_LOCK:
+            try:
+                for temporary, wanted, live_photo in self._staged:
+                    if live_photo:
+                        if live_photo not in live_numbers:
+                            stem = os.path.splitext(wanted)[0]
+                            live_numbers[live_photo] = free_number(self.dest, stem)
+                        wanted = numbered(wanted, live_numbers[live_photo])
+                    mark_as_downloaded(temporary)
+                    stored = self._publish(temporary, wanted)
+                    written.append(Stored(stored, live_photo))
+            except BaseException:
+                for name in reversed(written):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(self.dest, name))
+                raise
+        self._staged.clear()
+        return written
+
+    def _publish(self, temporary, wanted):
+        for index in range(MAX_NAME_ATTEMPTS):
+            name = numbered(wanted, index)
+            target = os.path.join(self.dest, name)
+            try:
+                if os.name == 'nt':
+                    os.rename(temporary, target)  # Windows never overwrites here.
+                else:
+                    os.link(temporary, target)
+            except FileExistsError:
+                continue
+            if os.name != 'nt':
+                os.unlink(temporary)
+            return name
+        raise FileExistsError(wanted)
+
+    def abort(self):
+        """Close and remove everything this upload stored."""
+        if self._output:
+            with contextlib.suppress(OSError):
+                self._output.close()
+            self._output = None
+        for temporary, _, _ in self._staged:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+        self._staged.clear()
+
+    # Framing
+
+    def _gzip(self, data):
+        if self._gzip_done:
+            if data:
+                raise ValueError('gzip body has trailing data')
+            return
+        while True:
+            out = self._inflater.decompress(data, IO_CHUNK_BYTES)
+            if out:
+                self._archive(out)
+            if self._inflater.eof:
+                if self._inflater.unused_data:
+                    raise ValueError('gzip body has trailing data')
+                self._gzip_done = True
+                return
+            data = self._inflater.unconsumed_tail
+            if not data and len(out) < IO_CHUNK_BYTES:
+                return
+
+    def _dvzip(self, data):
+        view = memoryview(data)
+        while len(view):
+            if self._block_left == 0:
+                need = 4 - len(self._held)
+                self._held += bytes(view[:need])
+                view = view[need:]
+                if len(self._held) < 4:
+                    return
+                value = int.from_bytes(self._held, 'big')
+                self._held = b''
+                self._block_left = value & 0x7fffffff
+                self._block_stored = bool(value & DVZIP_STORED)
+                self._inflater = None if self._block_stored else zlib.decompressobj()
+                if self._block_left == 0:
+                    if not self._block_stored:
+                        raise ValueError('empty compressed block')
+                    continue
+            piece = bytes(view[:self._block_left])
+            view = view[len(piece):]
+            self._block_left -= len(piece)
+            if self._block_stored:
+                self._archive(piece)
+                continue
+            self._inflate_block(piece)
+            if self._block_left == 0:
+                self._archive(self._inflater.flush())
+                if not self._inflater.eof:
+                    raise ValueError('truncated compressed block')
+                self._inflater = None
+
+    def _inflate_block(self, data):
+        while True:
+            out = self._inflater.decompress(data, IO_CHUNK_BYTES)
+            if self._inflater.unused_data:
+                raise ValueError('compressed block has trailing data')
+            if out:
+                self._archive(out)
+            data = self._inflater.unconsumed_tail
+            if not data and len(out) < IO_CHUNK_BYTES:
+                return
+
+    # CPIO
+
+    def _archive(self, data):
+        if not data:
+            return
+        self.decoded += len(data)
+        if self.decoded > self.byte_limit:
+            raise UploadLimitError(f'decompressed archive exceeds {self.byte_limit}-byte limit')
+        view = memoryview(data)
+        while len(view):
+            if self._skip:
+                step = min(self._skip, len(view))
+                self._skip -= step
+                view = view[step:]
+                continue
+            if self._pending is not None:
+                self._start_entry()
+                continue
+            if self._entry_left:
+                piece = view[:self._entry_left]
+                view = view[len(piece):]
+                self._entry_left -= len(piece)
+                if self._sink:
+                    self._sink.write(bytes(piece))
+                if not self._entry_left:
+                    self._finish_entry()
+                continue
+            if self._trailer_seen:
+                if any(view):
+                    raise cpio.CpioError('data after the archive trailer')
+                return
+            take = min(self._want - len(self._buf), len(view))
+            self._buf += view[:take]
+            view = view[take:]
+            if len(self._buf) == self._want:
+                held = bytes(self._buf)
+                self._buf.clear()
+                self._stage(held)
+
+    def _expect(self, size, stage):
+        self._want = size
+        self._stage = stage
+
+    def _on_magic(self, magic):
+        self._layout = cpio._format_for(magic)
+        self._expect(self._layout.rest_bytes, self._on_header)
+
+    def _on_header(self, rest):
+        mode, name_bytes, size = self._layout.fields(rest)
+        cpio._check_name_bytes(name_bytes)
+        self._header = (mode, name_bytes, size)
+        self._expect(name_bytes, self._on_name)
+
+    def _on_name(self, raw):
+        mode, name_bytes, size = self._header
+        layout = self._layout
+        name = cpio._name_from(raw)
+        self._skip = layout.padding(layout.header_bytes + name_bytes)
+        self._expect(cpio.MAGIC_BYTES, self._on_magic)
+        if name == cpio.TRAILER:
+            self._trailer_seen = True
+            return
+        self._pending = (name, mode, size, layout.padding(size))
+
+    def _start_entry(self):
+        name, mode, size, data_pad = self._pending
+        self._pending = None
+        self.budget.count_member()
+        self._entry_left = size
+        self._data_pad = data_pad
+        logging.debug('archive member %r, %d bytes', name, size)
+        leaf = name.rsplit('/', 1)[-1]
+        live_photo = live_photo_folder(name)
+        if (stat.S_ISREG(mode) and not leaf.startswith('._')
+                and not (live_photo and leaf == LIVE_PHOTO_METADATA)):
+            if self.budget.output_bytes + size > self.budget.byte_limit:
+                raise UploadLimitError(
+                    f'archive declares more than {self.budget.byte_limit} output bytes')
+            wanted = safe_name(name, 'file')
+            output = tempfile.NamedTemporaryFile(mode='wb', dir=self.dest,
+                                                 prefix='.airdrop-', suffix='.part', delete=False)
+            self._staged.append((output.name, wanted, live_photo))
+            self._output = output
+            self._sink = ExtractedFileWriter(output, self.budget, wanted, self.dest)
+        if size == 0:
+            self._finish_entry()
+
+    def _finish_entry(self):
+        if self._output:
+            self._output.close()
+            self._output = None
+        self._sink = None
+        self._skip = self._data_pad
+        self._data_pad = 0

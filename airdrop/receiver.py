@@ -15,7 +15,7 @@ import socket
 import ssl
 import struct
 import sys
-import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
@@ -47,6 +47,16 @@ BIND_ATTEMPTS = 5
 BIND_PAUSE_SECONDS = 2
 # Winsock's struct linger: enabled, zero seconds, which closes with a reset.
 LINGER_RESET = struct.pack('HH', 1, 0)
+# Connections open at once; more are closed before their TLS handshake. A
+# sender opens a few; this keeps a flood from piling up threads.
+MAX_CONNECTIONS = 24
+# Asks let through, as (burst, seconds per further ask): per sender address,
+# and for all senders together, since a flooder can change its address.
+ASKS_PER_SENDER = (6, 5.0)
+ASKS_OVERALL = (20, 1.0)
+MAX_TRACKED_SENDERS = 256
+# Web links stored from one ask; the rest are ignored.
+MAX_LINKS_PER_ASK = 16
 # Version 1 with no codecs listed makes the sender convert to legacy formats
 # (JPEG, not HEIF). The key has to be present in both answers.
 MEDIA_CAPABILITIES = json.dumps({'Version': 1}).encode()
@@ -82,6 +92,40 @@ class Watcher:
         pass
 
 
+class AskGate:
+    """Token buckets limiting how often asks get through: one per sender
+    address and one shared by all."""
+
+    def __init__(self, per_sender=ASKS_PER_SENDER, overall=ASKS_OVERALL):
+        self._per_sender = per_sender
+        self._overall = overall
+        self._lock = threading.Lock()
+        self._senders = {}
+        self._all = [float(overall[0]), time.monotonic()]
+
+    @staticmethod
+    def _take(bucket, burst, period, now):
+        bucket[0] = min(float(burst), bucket[0] + (now - bucket[1]) / period)
+        bucket[1] = now
+        if bucket[0] < 1:
+            return False
+        bucket[0] -= 1
+        return True
+
+    def allow(self, address):
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._senders.get(address)
+            if bucket is None:
+                if len(self._senders) >= MAX_TRACKED_SENDERS:
+                    # Forget the sender heard from longest ago.
+                    del self._senders[min(self._senders, key=lambda key: self._senders[key][1])]
+                bucket = self._senders[address] = [float(self._per_sender[0]), now]
+            if not self._take(bucket, *self._per_sender, now):
+                return False
+            return self._take(self._all, *self._overall, now)
+
+
 class Receiver(ThreadingHTTPServer):
     """Threaded because a sender opens several connections at once; a single
     thread would hold /Discover behind a stalled one."""
@@ -90,11 +134,13 @@ class Receiver(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, port, settings, watcher=None):
+    def __init__(self, port, settings, watcher=None, *, bind_address='::'):
         self.settings = settings
         self.watcher = watcher or Watcher()
         self.live = set()
-        super().__init__(('::', port), Handler)
+        self._live_lock = threading.Lock()
+        self.ask_gate = AskGate()
+        super().__init__((bind_address, port), Handler)
 
     def server_bind(self):
         # HTTPServer resolves the wildcard address with getfqdn(). AirDrop
@@ -105,27 +151,39 @@ class Receiver(ThreadingHTTPServer):
 
     def verify_request(self, request, client_address):
         # The socket listens on every interface; AirDrop only arrives on one.
-        return client_address[3] == self.settings.interface_index
+        if client_address[3] != self.settings.interface_index:
+            return False
+        with self._live_lock:
+            busy = len(self.live) >= MAX_CONNECTIONS
+        if busy:
+            logging.warning('connection from [%s]:%s refused: %d already open',
+                            client_address[0], client_address[1], MAX_CONNECTIONS)
+        return not busy
 
     def process_request(self, request, client_address):
         logging.info('connection from [%s]:%s', client_address[0], client_address[1])
-        self.live.add(request)
+        with self._live_lock:
+            self.live.add(request)
         super().process_request(request, client_address)
 
     def shutdown_request(self, request):
-        self.live.discard(request)
+        with self._live_lock:
+            self.live.discard(request)
         super().shutdown_request(request)
 
     def reset_sessions(self):
         """Reset what senders left open: a phone that has left the link never
         acknowledges a normal close, and the port would stay held for minutes."""
-        for sock in list(self.live):
+        with self._live_lock:
+            open_now = list(self.live)
+        for sock in open_now:
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, LINGER_RESET)
                 sock.close()
             except OSError:
                 pass
-            self.live.discard(sock)
+            with self._live_lock:
+                self.live.discard(sock)
 
     def handle_error(self, request, client_address):
         # A sender ends its keep-alive session with a reset once it is done,
@@ -251,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(items) > transfer.MAX_ARCHIVE_MEMBERS:
             self.reject(413, f'Ask exceeds {transfer.MAX_ARCHIVE_MEMBERS}-item limit')
             return
+        if not self.server.ask_gate.allow(self.client_address[0]):
+            self.reject(DECLINED_STATUS, 'too many asks; this one is declined')
+            return
         watcher = self.server.watcher
         self.accepted = watcher.asked(ask, self.client_address[0], self.sender_left)
         if self.accepted is None:
@@ -264,31 +325,37 @@ class Handler(BaseHTTPRequestHandler):
                 if not transfer.is_web_link(item):
                     logging.warning('ask: ignoring non-web item %.80r', item)
                     continue
+                if len(links) >= MAX_LINKS_PER_ASK:
+                    logging.warning('ask: more than %d links; the rest are ignored',
+                                    MAX_LINKS_PER_ASK)
+                    break
                 stored = transfer.store_link(item, self.server.settings.dest)
                 logging.info('link stored as %s', stored)
                 links.append(stored)
             watcher.stored(self.accepted, links)
         self.answer(self.identity_plist())
 
-    def receive_archive(self, raw, budget, plan, deadline, tid, on_progress):
-        """Store the upload's files; returns their names and whether the body
-        ended. An iPhone never ends the body of a video or a Live Photo."""
+    def receive_archive(self, extractor, budget, plan, deadline, tid):
+        """Store the upload's files as they arrive; returns their names and
+        whether the body ended. An iPhone never ends the body of a video or a
+        Live Photo."""
         dest = self.server.settings.dest
 
         def expect_little_more():
             deadline.idle_seconds = transfer.END_MARKER_WAIT_SECONDS
             self.request.settimeout(deadline.idle_seconds)
 
+        extractor.on_complete = expect_little_more
+        started = time.monotonic()
         try:
             wire_bytes = transfer.read_request_body(
-                self.rfile, self.headers,
-                transfer.EndWatchingFile(raw, expect_little_more, on_progress),
+                self.rfile, self.headers, extractor,
                 budget.byte_limit, disk=dest, plan=plan, deadline=deadline)
         except TimeoutError as stall:
-            if not deadline.between_chunks:
+            if not deadline.between_chunks or not extractor.complete:
                 raise
             try:
-                written = transfer.store_upload(raw, dest, tid, budget)
+                written = extractor.finish()
             except transfer.UploadLimitError:
                 raise
             except ValueError:
@@ -296,8 +363,10 @@ class Handler(BaseHTTPRequestHandler):
             logging.info('upload %s: %d bytes received, a complete archive '
                          'with no end marker', tid, deadline.transferred)
             return written, False
-        logging.info('upload %s: %d bytes received', tid, wire_bytes)
-        return transfer.store_upload(raw, dest, tid, budget), True
+        seconds = max(time.monotonic() - started, 1e-6)
+        logging.info('upload %s: %d bytes received in %.1f s (%.2f MB/s)', tid, wire_bytes,
+                     seconds, wire_bytes / seconds / 1e6)
+        return extractor.finish(), True
 
     def handle_upload(self):
         settings = self.server.settings
@@ -319,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
         deadline = transfer.ReadDeadline()
         plan = None
         refused = None
+        extractor = None
         try:
             budget = transfer.ReceiveBudget(settings.dest, settings.max_receive_percent)
             plan = transfer.body_plan(self.headers, budget.byte_limit)
@@ -329,10 +399,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('Expect', '').lower() == '100-continue':
                 self.send_response_only(100)
                 self.end_headers()
-            with tempfile.TemporaryFile(dir=settings.dest) as raw:
-                written, ended = self.receive_archive(
-                    raw, budget, plan, deadline, tid,
-                    lambda done: watcher.upload_progress(token, done))
+            extractor = transfer.StreamExtractor(
+                settings.dest, budget.byte_limit,
+                on_progress=lambda done: watcher.upload_progress(token, done))
+            written, ended = self.receive_archive(extractor, budget, plan, deadline, tid)
             logging.info('upload %s: stored %s', tid, ', '.join(written))
         except TimeoutError as error:
             expected = plan[1] if plan else None
@@ -345,9 +415,18 @@ class Handler(BaseHTTPRequestHandler):
             refused = 507, f'storage failed: {error}'
         except Exception as error:
             refused = 422, f'upload is not a valid bounded DVZip archive: {error}'
+        except BaseException:
+            if extractor:
+                extractor.abort()
+            raise
         finally:
+            if refused and extractor:
+                extractor.abort()
             transfer.UPLOAD_SLOTS.release()
-            self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
+            try:
+                self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
+            except OSError:
+                pass  # Stop may already have closed this socket.
         if refused:
             watcher.upload_failed(token, refused[1])
             self.reject(*refused)

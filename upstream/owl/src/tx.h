@@ -61,6 +61,11 @@ int awdl_init_full_data_frame(uint8_t *buf, const struct ether_addr *src, const 
 
 int ieee80211_init_radiotap_header(uint8_t *buf);
 
+/* Legacy rate (6, 9, 12, 18, 24, 36, 48 or 54 Mbit/s) for unicast data
+ * frames; -1 for any other value. 54 unless set. */
+int awdl_set_data_tx_rate(int mbps);
+int awdl_data_tx_rate(void);
+
 int ieee80211_init_awdl_hdr(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                             struct ieee80211_state *, uint16_t type);
 

@@ -19,6 +19,19 @@ public:
 inline bool stop_file_present(const std::filesystem::path& path) {
   return !path.empty() && std::filesystem::exists(path);
 }
+// std::this_thread::sleep_for(1 ms) can last a whole scheduler tick (~15.6 ms)
+// on Windows, so every momentarily full TX ring stalled sending that long.
+inline void backpressure_pause() {
+  struct LocalTimer {
+    HANDLE handle=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    ~LocalTimer(){if(handle)CloseHandle(handle);}
+  };
+  thread_local LocalTimer local;
+  auto timer=local.handle;
+  LARGE_INTEGER due;due.QuadPart=-2500; // 250 us
+  if(timer && SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE) && WaitForSingleObject(timer,1000)==WAIT_OBJECT_0)return;
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
 // The production Device and offline model share the exact bridge consumer.
 // Only one command reader is allowed; POLL is serviced by a separate thread.
 template<class Driver> class Bridge {
@@ -48,7 +61,7 @@ template<class Driver> class Bridge {
       if(!r.result)return r;
       if(r.result!=pending)throw std::runtime_error("radio operation failed: "+std::to_string(r.result));
       if(std::chrono::steady_clock::now()>=until)throw std::runtime_error("radio backpressure timeout");
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      backpressure_pause();
     }
   }
 public:
@@ -101,9 +114,10 @@ public:
       if(capture_)capture_->transmitted(p);
     }
   }
-  Bytes poll() {
+  Bytes poll(bool* consumed_record=nullptr) {
     ++rx_.poll_calls;
     auto r=call(Poll);healthy(r);
+    if(consumed_record) *consumed_record=!r.record.empty() || r.result==-1;
     // With a fixed valid POLL envelope and full-sized buffers, INVALID while
     // still healthy is a malformed on-air packet, not a failed transport.
     if((r.result==-3 || r.result==-1) && r.record.empty()){rx_.empty(r.result);return {};}
@@ -135,7 +149,10 @@ public:
 
 // Windows Sleep(1) can take a full scheduler tick. Sleeping after every poll
 // capped a busy monitor ring at ~64 packets/s, including discarded traffic.
-// Drain bounded batches, then yield with a high-resolution 1 ms timer.
+// Drain bounded batches, then yield with a high-resolution 1 ms timer. A batch
+// keeps going while frames keep coming (up to 256) and ends after a few empty
+// polls, so a transfer is not held to 32 frames per millisecond and an idle
+// ring costs fewer polls than before.
 class PollPause {
   HANDLE timer_;
 public:
@@ -155,8 +172,12 @@ template<class Session,class Deliver,class Pause>
 void receive_loop(Session& session,std::atomic<bool>& stopped,Deliver deliver,Pause& pause) {
   while(!stopped) {
     // Empty output includes filtered frames, so it cannot mean the ring is empty.
-    for(unsigned i=0;i<32 && !stopped;++i) {
-      auto rx=session.poll();
+    unsigned empty=0;
+    for(unsigned i=0;i<256 && !stopped && empty<4;++i) {
+      bool consumed=false;
+      auto rx=session.poll(&consumed);
+      if(!consumed){++empty;continue;}
+      empty=0;
       if(!rx.empty())deliver(rx);
     }
     if(!stopped)pause();

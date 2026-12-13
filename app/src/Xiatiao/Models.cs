@@ -46,19 +46,18 @@ public sealed class ReceivedItem : Observable
 public sealed class TransferItem : Observable
 {
     public string Id { get; init; } = "";
-    private string _sender = "", _description = "", _progressText = "等待你确认";
+    private string _sender = "", _description = "", _progressText = "等待发送端传输…";
     public string Sender { get => _sender.Length == 0 ? L.T("附近设备") : _sender; init => _sender = value; }
     public int? FileCount { get; init; }
     public string Description { get => FileCount is int count ? L.F("{0} 个文件", count) : _description.Length == 0 ? L.T("文件") : _description; init => _description = value; }
     internal string SourceDescription => FileCount is int count ? $"{count} 个文件" : _description;
     public double Progress { get; private set; }
     public string ProgressText => L.T(_progressText);
-    public bool IsWaiting { get; private set; } = true;
     public bool IsTransferring { get; private set; }
-    public void Update(string text, bool waiting = false, bool transferring = false, double progress = 0)
+    public void Update(string text, bool transferring = false, double progress = 0)
     {
-        _progressText = text; IsWaiting = waiting; IsTransferring = transferring; Progress = Math.Clamp(progress, 0, 100);
-        Changed(nameof(ProgressText)); Changed(nameof(IsWaiting)); Changed(nameof(IsTransferring)); Changed(nameof(Progress));
+        _progressText = text; IsTransferring = transferring; Progress = Math.Clamp(progress, 0, 100);
+        Changed(nameof(ProgressText)); Changed(nameof(IsTransferring)); Changed(nameof(Progress));
     }
     internal void RefreshLanguage() { Changed(nameof(Sender)); Changed(nameof(Description)); Changed(nameof(ProgressText)); }
 }

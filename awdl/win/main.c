@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* AWDL daemon for Windows: OWL's protocol core, driven by the radio daemon.
- * Usage: awdld [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-v] [-v].
+ * Usage: awdld [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] [-v].
  * -n: no host adapter. -r: no device identities in the log. -s: spatial
  * streams to announce, 2 unless told. -l: announce the long guard interval
  * only. -j: microseconds to wait for the next TCP segment of a burst before
- * the joined ones go to the host, 400 unless told and 0 for no joining. */
+ * the joined ones go to the host, 400 unless told and 0 for no joining.
+ * -t: legacy rate in Mbit/s for data frames to one peer (6, 9, 12, 18, 24,
+ * 36, 48 or 54), 54 unless told; action and multicast frames stay at 12. */
 #include <getopt.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,7 +18,9 @@
 #include "host_if.h"
 #include "log.h"
 #include "radio_client.h"
+#include "slot_policy.h"
 #include "redact.h"
+#include "tx.h"
 #include "win_internal.h"
 
 #define STATUS_PERIOD_S 2.0
@@ -27,6 +31,8 @@
 
 static int shown_level = LOG_INFO;
 static int redact_log;
+static int observe_target;
+static struct ether_addr target;
 static struct redactor redactor;
 /* The radio client's reader thread logs too. */
 static SRWLOCK redactor_lock = SRWLOCK_INIT;
@@ -82,6 +88,13 @@ static void print_status(struct ev_loop *loop, ev_timer *timer, int revents) {
 	(void) revents;
 	struct daemon_state *state = timer->data;
 	const struct awdl_stats *stats = &state->awdl_state.stats;
+	static unsigned int reports_left = 10;
+	if (observe_target && reports_left) {
+		int social, slots149;
+		winawdl_peer_slots(&state->awdl_state, &target, clock_time_us(), &social, &slots149);
+		log_info("peer slots ch6=%d ch149=%d", social, slots149);
+		--reports_left;
+	}
 	char tree[256] = "";
 	char joined[48] = "";
 	awdl_election_tree_print(&state->awdl_state.election, tree, sizeof(tree));
@@ -101,9 +114,15 @@ int main(int argc, char *argv[]) {
 	int short_guard_interval = 1;
 	int option;
 	winawdl_join_segments(DEFAULT_JOIN_WAIT_US);
-	while ((option = getopt(argc, argv, "c:nrs:lj:v")) != -1) {
+	while ((option = getopt(argc, argv, "c:nrs:lj:t:vP:")) != -1) {
 		if (option == 'c') {
 			channel = atoi(optarg);
+		} else if (option == 'P') {
+			struct ether_addr *addr = ether_aton(optarg);
+			if (!addr || (addr->ether_addr_octet[0] & 1)) return EXIT_FAILURE;
+			target = *addr;
+			observe_target = 1;
+			winawdl_trial_fixed_channel(1);
 		} else if (option == 'n') {
 			host_name = "";
 		} else if (option == 'r') {
@@ -114,12 +133,17 @@ int main(int argc, char *argv[]) {
 			short_guard_interval = 0;
 		} else if (option == 'j') {
 			winawdl_join_segments(atoi(optarg));
+		} else if (option == 't') {
+			if (awdl_set_data_tx_rate(atoi(optarg)) < 0) {
+				fprintf(stderr, "-t takes 6, 9, 12, 18, 24, 36, 48 or 54\n");
+				return EXIT_FAILURE;
+			}
 		} else if (option == 'v') {
 			if (log_level < LOG_TRACE)
 				log_level++;
 		} else {
 			fprintf(stderr,
-				"usage: %s [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-v] "
+				"usage: %s [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] "
 				"[-v]\n",
 				argv[0]);
 			return EXIT_FAILURE;
@@ -150,6 +174,8 @@ int main(int argc, char *argv[]) {
 	/* The radio's RSSI scale is not calibrated, so do not gate peers on it. */
 	state.awdl_state.filter_rssi = 0;
 	log_info("AWDL address %s on channel %d", ether_ntoa(&state.io.if_ether_addr), channel);
+	log_info("unicast data at %d Mbit/s, %d spatial stream(s) announced, %s guard interval",
+		 awdl_data_tx_rate(), streams, short_guard_interval ? "short" : "long");
 	if (state.io.host_ifindex)
 		log_info("host interface %s, index %d", state.io.host_ifname,
 			 state.io.host_ifindex);

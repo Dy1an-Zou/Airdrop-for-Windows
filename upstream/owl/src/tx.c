@@ -294,7 +294,32 @@ int awdl_init_version_tlv(uint8_t *buf, const struct awdl_state *state) {
 	return sizeof(struct awdl_version_tlv);
 }
 
+/* Legacy OFDM rate, in Mbit/s, for unicast data frames. Action frames and
+ * multicast data stay at 12 Mbit/s: every device in range must hear them and
+ * no ACK tells the sender they were lost. winawdl: awdld -t sets this. */
+static int data_tx_rate_mbps = 54;
+
+int awdl_set_data_tx_rate(int mbps) {
+	switch (mbps) {
+		case 6: case 9: case 12: case 18: case 24: case 36: case 48: case 54:
+			data_tx_rate_mbps = mbps;
+			return 0;
+		default:
+			return -1;
+	}
+}
+
+int awdl_data_tx_rate(void) {
+	return data_tx_rate_mbps;
+}
+
+static int ieee80211_init_radiotap_header_at(uint8_t *buf, int rate_mbps);
+
 int ieee80211_init_radiotap_header(uint8_t *buf) {
+	return ieee80211_init_radiotap_header_at(buf, 12);
+}
+
+static int ieee80211_init_radiotap_header_at(uint8_t *buf, int rate_mbps) {
 	/*
 	 * TX radiotap headers and mac80211
 	 * https://www.kernel.org/doc/Documentation/networking/mac80211-injection.txt
@@ -309,7 +334,7 @@ int ieee80211_init_radiotap_header(uint8_t *buf) {
 	/* TODO Adjust PHY parameters based on receiver capabilities */
 
 	present |= ieee80211_radiotap_type_to_mask(IEEE80211_RADIOTAP_RATE);
-	*ptr = htole16(ieee80211_radiotap_rate_to_val(12));
+	*ptr = (uint8_t) ieee80211_radiotap_rate_to_val(rate_mbps);
 	ptr += sizeof(uint8_t);
 
 	hdr->it_len = htole16((uint16_t) (ptr - buf));
@@ -388,8 +413,9 @@ int awdl_init_full_data_frame(uint8_t *buf, const struct ether_addr *src, const 
                               const uint8_t *payload, unsigned int plen,
                               struct awdl_state *state, struct ieee80211_state *ieee80211_state) {
 	uint8_t *ptr = buf;
+	const int multicast = dst->ether_addr_octet[0] & 1;
 
-	ptr += ieee80211_init_radiotap_header(ptr);
+	ptr += ieee80211_init_radiotap_header_at(ptr, multicast ? 12 : data_tx_rate_mbps);
 	ptr += ieee80211_init_awdl_data_hdr(ptr, src, dst, ieee80211_state);
 	ptr += llc_init_awdl_hdr(ptr);
 	ptr += awdl_init_data(ptr, state);

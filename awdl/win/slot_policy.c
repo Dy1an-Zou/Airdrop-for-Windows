@@ -2,6 +2,27 @@
 #include "schedule.h"
 #include "slot_policy.h"
 
+/* Explicit fixed-channel trial. The supervisor starts a new radio generation
+ * and verifies its reported channel before a transfer is attempted. */
+static int fixed_trial;
+void winawdl_trial_fixed_channel(int enabled) { fixed_trial = enabled; }
+
+int winawdl_peer_slots(const struct awdl_state *state, const struct ether_addr *target,
+                       uint64_t now, int *slots6, int *slots149) {
+    struct awdl_peer *peer = NULL;
+    *slots6 = *slots149 = 0;
+    if (awdl_peer_get(state->peers.peers, target, &peer) != PEERS_OK ||
+        !peer || !peer->is_valid || !peer->has_sequence || now < peer->last_update ||
+        now - peer->last_update >= state->peers.timeout)
+        return 0;
+    for (int i = 0; i < AWDL_CHANSEQ_LENGTH; ++i) {
+        int channel = awdl_chan_num(peer->sequence[i], peer->sequence_enc);
+        if (channel == 6) ++*slots6;
+        if (channel == 149) ++*slots149;
+    }
+    return 1;
+}
+
 /* A channel-6 social visit may last only the first 16-TU AW of a 64-TU
  * slot. The legacy multicast guard excludes that whole visit. Keep the
  * shorter 3-TU guard on this fixed radio, including its trailing retry;
@@ -17,7 +38,7 @@ int winawdl_multicast_guard(const struct awdl_state *state) {
  * channel-update parser rejects. Peer overlap still gates actual TX below. */
 static void advertise_fixed_channel(struct awdl_state *state) {
     if (state->channel.enc == AWDL_CHAN_ENC_OPCLASS &&
-        awdl_chan_num(state->channel.master, AWDL_CHAN_ENC_OPCLASS) == 6)
+        (fixed_trial || awdl_chan_num(state->channel.master, AWDL_CHAN_ENC_OPCLASS) == 6))
         awdl_chanseq_init_static(state->channel.sequence, &state->channel.master);
 }
 
@@ -34,7 +55,7 @@ int winawdl_init_full_action_frame(uint8_t *buf, struct awdl_state *state,
  * This is an interoperability candidate, not proof that Apple accepts it. */
 int winawdl_is_multicast_eaw(const struct awdl_state *state, uint64_t now) {
     if (state->channel.enc != AWDL_CHAN_ENC_OPCLASS ||
-        awdl_chan_num(state->channel.master, AWDL_CHAN_ENC_OPCLASS) != 6)
+        (!fixed_trial && awdl_chan_num(state->channel.master, AWDL_CHAN_ENC_OPCLASS) != 6))
         return awdl_is_multicast_eaw(state, now);
 
     int known = 0, overlaps = 0;

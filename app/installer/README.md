@@ -1,5 +1,8 @@
 # 0.2.5 安装器开发说明
 
+> 0.2.10 使用 [ZIP 和 PowerShell 脚本](../../docs/INSTALL.md)。本目录保留 0.2.5 的 EXE 安装器，不能用于新版运行包。
+> Version 0.2.10 uses the [ZIP and PowerShell scripts](../../docs/INSTALL.md#english). The older EXE installer in this directory accepts only its own payload.
+
 当前安装器为 0.2.5，MT7925 / RTL8852CE 分别嵌入对应运行包。更新接受固定清单摘要的 0.2.2、0.2.3 MT、0.2.4 RTL、本机 0.2.5 候选和本次精确包；仍拒绝跨后端或原生组件变化的升级。
 
 Current setup version: 0.2.5. Build a separate executable for each adapter's verified payload. Pinned older manifests are accepted only when backend identity and protected components match. See [installation](../../docs/INSTALL.md), [release notes](../../docs/releases/v0.2.5.md) and [RTL prerequisites](../../docs/RTL8852CE.md).

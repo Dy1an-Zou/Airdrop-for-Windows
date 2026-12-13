@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "schedule.h"
+#include "slot_policy.h"
 
 int winawdl_is_multicast_eaw(const struct awdl_state *, uint64_t);
 int __wrap_log_log(int level, const char *file, int line, const char *fmt, ...) {
@@ -53,6 +54,23 @@ int main(void) {
     expect(!winawdl_is_multicast_eaw(&state, now), "other configurations retain upstream policy");
     state.sync.aw_counter = 40;
     expect(winawdl_is_multicast_eaw(&state, now), "legacy slot10 remains for other configurations");
+    int social, selected;
+    const struct ether_addr other = {{2, 3, 4, 5, 6, 8}};
+    peer->sequence_enc = AWDL_CHAN_ENC_OPCLASS;
+    expect(!winawdl_peer_slots(&state, &other, now, &social, &selected), "only target is eligible");
+    expect(!winawdl_peer_slots(&state, &addr, now, &social, &selected), "missing schedule is ineligible");
+    peer->has_sequence = 1;
+    expect(winawdl_peer_slots(&state, &addr, now, &social, &selected) &&
+           social == 1 && selected == 2, "count the selected peer's real slots");
+    peer->sequence[2].opclass.chan_num = 100;
+    expect(winawdl_peer_slots(&state, &addr, now, &social, &selected) && social == selected, "equal measured overlap on a tie");
+    expect(!winawdl_peer_slots(&state, &addr, origin+state.peers.timeout, &social, &selected), "ignore expired peer");
+    winawdl_trial_fixed_channel(1);
+    state.sync.aw_counter = 0;
+    state.channel.master.opclass.chan_num = 36;
+    awdl_chanseq_init_static(state.channel.sequence, &state.channel.master);
+    expect(winawdl_is_multicast_eaw(&state, now), "trial on 36 uses target's overlapping slot zero");
+    winawdl_trial_fixed_channel(0);
     awdl_peers_free(state.peers.peers);
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

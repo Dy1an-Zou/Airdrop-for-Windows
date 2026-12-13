@@ -1,6 +1,6 @@
 <Project>
   <!-- Everything a build writes goes under build\app, which git ignores. -->
-  <PropertyGroup>
+  <PropertyGroup Condition="'$(UseArtifactsOutput)' != 'true'">
     <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)..\build\app\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
     <OutputPath>$(MSBuildThisFileDirectory)..\build\app\$(MSBuildProjectName)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>

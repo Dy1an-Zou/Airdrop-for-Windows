@@ -34,17 +34,35 @@ internal static class AppChecks
             }
             var payload = Path.Combine(receive, "received.txt"); File.WriteAllText(payload, "received payload");
             using var model = new AppController(true);
-            using (var asked = JsonDocument.Parse("{\"event\":\"asked\",\"id\":\"r1\",\"sender\":\"iPhone\",\"files\":[{\"name\":\"received.txt\"}]}")) model.HandleEvent(asked.RootElement);
-            if (model.Pending.Count != 1 || !model.Pending[0].IsWaiting) throw new Exception("来件确认没有保留等待状态");
-            results.Add("incoming requires explicit accept");
-            using (var done = JsonDocument.Parse(JsonSerializer.Serialize(new { @event = "stored", id = "r1", folder = receive, names = new[] { "received.txt" } }))) model.HandleEvent(done.RootElement);
-            if (model.Pending.Count != 0 || model.Files.Count != 1 || model.Files[0].Bytes != new FileInfo(payload).Length) throw new Exception("已接收文件未正确入库");
+            int sounds = 0, windows = 0, balloons = 0;
+            model.ReceiveAccepted += () => sounds++;
+            model.FilesReceived += () => windows++;
+            model.Notification += (_, _) => balloons++;
+            void Event(object value) => model.HandleEvent(JsonSerializer.SerializeToElement(value));
+            void Offer(string id)
+            {
+                Event(new { @event = "asked", id, sender = "iPhone", files = new[] { new { name = "received.txt" } } });
+                Event(new { @event = "answered", id, how = "accepted" });
+            }
+            Offer("r1");
+            Offer("r1"); // An already-accepted batch should ring only once.
+            if (model.Pending.Count != 1 || sounds != 1 || windows != 0 || balloons != 0) throw new Exception("来件应响一次，完成前不得弹窗");
+            File.WriteAllText(Path.Combine(receive, "second.txt"), "second file");
+            var storedEvent = new { @event = "stored", id = "r1", folder = receive, names = new[] { "second.txt", "received.txt" } };
+            Event(storedEvent); Event(storedEvent);
+            if (model.Pending.Count != 0 || model.Files.Count != 2 || model.Files[0].Bytes != new FileInfo(payload).Length || windows != 1 || sounds != 1 || balloons != 0) throw new Exception("一批来件应完整入库，并且只显示一次主窗口");
+            Offer("r2"); Event(new { @event = "lost", id = "r2", reason = "cancelled" });
+            Offer("r3"); Event(new { @event = "stored", id = "r3", folder = receive, names = Array.Empty<string>() });
+            Offer("r4"); Event(new { @event = "stored", id = "r4", folder = receive, names = new[] { "second.txt", "missing.txt" } });
+            if (model.Files.Count != 2 || windows != 1 || balloons != 0 || model.Pending.Count != 0) throw new Exception("中断、空批次和未落盘的文件不能触发成功窗口或收件通知");
+            results.Add("one invite sound per accepted batch; one window after verified storage; no receive balloons, premature or duplicate completion");
             var history = Path.Combine(folder, "history.json"); Store.Write(history, model.Files.ToArray());
-            if (Store.Read(history, Array.Empty<ReceivedItem>()).Single().FullPath != payload) throw new Exception("历史记录持久化失败");
+            if (Store.Read(history, Array.Empty<ReceivedItem>()).First().FullPath != payload) throw new Exception("历史记录持久化失败");
             results.Add("stored event preserves file and history roundtrip");
             model.ClearHistoryCommand.Execute(null);
             if (model.Files.Count != 0 || !File.Exists(payload)) throw new Exception("清除记录误删了文件"); results.Add("clear history preserves received files");
             ReceiverProcess.EnsureIdentity(Path.Combine(folder, "keys")); results.Add("per-user certificate generated without openssl");
+            CheckRadioFault(folder, results);
             CheckSending(folder, results);
             CheckFileActions(folder, results);
             CheckTransfer(folder, results);
@@ -52,6 +70,128 @@ internal static class AppChecks
         }
         catch (Exception error) { Store.Write(Path.Combine(folder, "checks.json"), new { passed = false, checks = results, error = error.ToString() }); return 1; }
     }
+    private sealed class FixtureRadio : IRadioControl
+    {
+        public event Action<string, string>? StateChanged;
+        public int Starts, Stops;
+        public bool ConfirmStop;
+        public bool DeferStopReply;
+        public void Emit(string state, string detail) => StateChanged?.Invoke(state, detail);
+        public Task StartAsync() { Starts++; Emit("starting", "准备无线"); return Task.CompletedTask; }
+        public Task StopAsync()
+        {
+            Stops++;
+            Emit("stopping", "正在关闭 AirDrop…");
+            if (!DeferStopReply) Emit(ConfirmStop ? "off" : "error", ConfirmStop ? "AirDrop 已关闭" : "无线助手未连接，无法确认无线已关闭");
+            return Task.CompletedTask;
+        }
+        public void Dispose() { }
+    }
+
+    private static void CheckRadioFault(string folder, List<string> results)
+    {
+        static void Drain() => Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+        static void PumpUntil(Func<bool> done)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done() && clock.Elapsed < TimeSpan.FromSeconds(3)) { Drain(); Thread.Sleep(1); }
+            if (!done()) throw new TimeoutException("Radio UI fixture did not settle");
+        }
+        static void Expect(bool value, string invariant) { if (!value) throw new InvalidOperationException(invariant); }
+        var data = Path.Combine(folder, "radio-ui");
+        Directory.CreateDirectory(data);
+        var settings = Path.Combine(data, "settings.json");
+        Store.Write(settings, new Preferences { Name = "Fixture", Folder = data, Language = "zh-CN" });
+        var radio = new FixtureRadio();
+        using var model = new AppController(false, data, radio);
+        model.IsEnabled = true;
+        Drain();
+        Expect(model.IsEnabled && radio.Starts == 1, "Switch must request START");
+        var originalSettings = File.ReadAllBytes(settings);
+        const string cause = "无线助手连接中断：fixture pipe";
+        radio.Emit("disconnected", cause);
+        Drain();
+        Expect(!model.IsEnabled && !model.IsBusy && model.StatusText == "AirDrop 已暂停", "Disconnected receiver must reach a retryable terminal state");
+        Expect(model.ErrorText == cause && radio.Stops == 1, "Cleanup must preserve the first fault and must not loop");
+        radio.Emit("on", "旧会话");
+        model.HandleEvent(JsonSerializer.SerializeToElement(new { @event = "receiving", on = true }));
+        Drain();
+        Expect(!model.IsEnabled && !model.IsBusy && radio.Stops == 1 && model.StatusText == "AirDrop 已暂停", "Late ready events must not revive a faulted receiver");
+        model.IsEnabled = true;
+        radio.Emit("off", "旧的关闭确认");
+        PumpUntil(() => radio.Starts == 2);
+        Drain();
+        Expect(model.IsEnabled && model.IsBusy && !model.HasError && radio.Starts == 2, "Late STOP acknowledgement must not cancel a fresh START");
+
+        model.Pending.Add(new TransferItem { Id = "active" });
+        var blocked = model.ShutdownAsync();
+        PumpUntil(() => blocked.IsCompleted);
+        try { blocked.GetAwaiter().GetResult(); throw new Exception("Active transfer must not be interrupted on quit"); }
+        catch (InvalidOperationException) { }
+        Expect(radio.Stops == 1, "Quitting during a transfer must not stop the radio");
+        model.Pending.Clear();
+        var exit = model.ShutdownAsync();
+        PumpUntil(() => exit.IsCompleted);
+        Expect(!exit.GetAwaiter().GetResult(), "Quit must distinguish unconfirmed radio shutdown");
+        Expect(!model.IsBusy && model.StatusText == "AirDrop 已暂停" && model.HasError, "Failed shutdown must leave the last status truthful");
+        Expect(originalSettings.SequenceEqual(File.ReadAllBytes(settings)), "Fault, retry and quit must preserve user preferences");
+
+        radio = new FixtureRadio { ConfirmStop = true };
+        using var normal = new AppController(false, data, radio);
+        normal.IsEnabled = true;
+        normal.IsEnabled = false;
+        Drain();
+        Expect(!normal.IsEnabled && !normal.IsBusy && normal.StatusText == "AirDrop 已关闭", "Confirmed STOP must still publish the normal off state");
+        var confirmed = normal.ShutdownAsync();
+        PumpUntil(() => confirmed.IsCompleted);
+        Expect(confirmed.GetAwaiter().GetResult(), "Normal quit needs a confirmed STOP");
+        radio = new FixtureRadio { ConfirmStop = true };
+        using var recoverable = new AppController(false, data, radio);
+        recoverable.IsEnabled = true;
+        Drain();
+        void Ready(AppController controller) => controller.HandleEvent(JsonSerializer.SerializeToElement(new { @event = "receiving", on = true }));
+        Ready(recoverable);
+        radio.Emit("disconnected", cause);
+        PumpUntil(() => radio.Starts == 2);
+        Ready(recoverable);
+        Expect(recoverable.IsEnabled && !recoverable.HasError && recoverable.StatusText == "AirDrop 已开启", "Confirmed cleanup may restore a previously ready receiver once");
+        radio.Emit("disconnected", cause);
+        Drain();
+        Expect(radio.Starts == 2 && !recoverable.IsEnabled && !recoverable.IsBusy && recoverable.ErrorText == cause,
+            "A second disconnect must not loop; even confirmed cleanup preserves its cause");
+
+        radio = new FixtureRadio();
+        using var uncertain = new AppController(false, data, radio);
+        uncertain.IsEnabled = true;
+        Drain();
+        Ready(uncertain);
+        radio.Emit("disconnected", cause);
+        PumpUntil(() => radio.Stops == 1 && !uncertain.IsEnabled && !uncertain.IsBusy);
+        Expect(radio.Stops == 1 && radio.Starts == 1 && !uncertain.IsEnabled && uncertain.ErrorText == cause,
+            "An unconfirmed STOP must end automatic recovery without submitting a new START");
+
+        foreach (var quit in new[] { false, true })
+        {
+            radio = new FixtureRadio { DeferStopReply = true };
+            using var interrupted = new AppController(false, data, radio);
+            interrupted.IsEnabled = true;
+            Drain();
+            Ready(interrupted);
+            radio.Emit("disconnected", cause);
+            Drain();
+            Expect(radio.Stops == 1 && interrupted.IsEnabled, "A pending automatic STOP must keep manual off available");
+            Task<bool>? quitting = null;
+            if (quit) quitting = interrupted.ShutdownAsync();
+            else interrupted.IsEnabled = false;
+            radio.Emit("off", "AirDrop 已关闭");
+            Drain();
+            if (quitting is not null) PumpUntil(() => quitting.IsCompleted);
+            Expect(!interrupted.IsEnabled && radio.Starts == 1, "Manual off or quit must cancel a queued automatic START");
+            Expect(Store.Read(settings, new Preferences()).Enabled == quit, "Only explicit off may clear the saved receive preference");
+        }
+        results.Add("radio disconnect preserves first fault; only a ready receiver retries once after confirmed STOP; manual off, quit, unconfirmed shutdown and stale replies use real controller paths");
+    }
+
     private static void CheckFileActions(string folder, List<string> results)
     {
         var root = Path.Combine(folder, "file-action-fixtures"); Directory.CreateDirectory(root);
@@ -145,14 +285,14 @@ internal static class AppChecks
             sender = Process.Start(info) ?? throw new IOException("测试发送进程未启动");
             var stdout = sender.StandardOutput.ReadToEndAsync(); var stderr = sender.StandardError.ReadToEndAsync();
             var asked = Wait("asked");
-            if (Directory.GetFiles(receive).Length != 0 || !model.Pending.Single().IsWaiting) throw new Exception("未确认就保存了文件");
-            receiver.Send(new { @do = "answer", id = asked.GetProperty("id").GetString(), accept = true });
+            if (asked.GetProperty("waits").GetBoolean() || model.Pending.Count != 1) throw new Exception("自动收件仍在等待人工确认");
+            if (Wait("answered").GetProperty("how").GetString() != "accepted") throw new Exception("接收请求未自动接受");
             Wait("stored");
             if (!sender.WaitForExit(10000)) throw new TimeoutException("测试发送进程未退出");
             if (sender.ExitCode != 0) throw new IOException(stderr.GetAwaiter().GetResult());
             var stored = model.Files.Single();
             if (SHA256.HashData(File.ReadAllBytes(source)).SequenceEqual(SHA256.HashData(File.ReadAllBytes(stored.FullPath))) == false) throw new Exception("实际传输后的文件摘要不一致");
-            results.Add("packaged Python engine -> HTTPS/CPIO -> explicit accept -> controller history -> identical SHA256");
+            results.Add("packaged Python engine -> HTTPS/CPIO -> automatic acceptance -> controller history -> identical SHA256");
             Store.Write(Path.Combine(folder, "loopback.json"), new { passed = true, radioStarted = false, bytes = stored.Bytes, sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(stored.FullPath))).ToLowerInvariant() });
         }
         finally

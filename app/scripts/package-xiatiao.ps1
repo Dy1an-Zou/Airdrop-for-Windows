@@ -56,8 +56,8 @@ foreach ($name in @('XiatiaoAirDrop.exe', 'XiatiaoAirDrop.dll', 'XiatiaoAirDrop.
 }
 if (-not (Test-Path -LiteralPath (Join-Path $python 'python.exe') -PathType Leaf)) { throw '便携 Python 缺少 python.exe。' }
 $runtimeHashes = [ordered]@{
-    'awdld.exe' = 'cc4cc3bdffb8ae3ed18dd9d7d7056fd1769ba1e55b9338619a2eb552d5f29130'
-    'winawdl_mt7925.exe' = '79e1bc7422c699cd6b0dfd378c9c910dc1d6d3654d748aa904e7232e9f880df2'
+    'awdld.exe' = 'f0227d3345ca5ca4f564a531ddee2c2c6f512f88840057a2f23ae9f16e4a4d6a'
+    'winawdl_mt7925.exe' = '7dd05c8c66dc1c125f737e4b5c0e1bbbec3108896cc172dcf26be828e1b973e4'
     'wintun.dll' = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
 }
 $firmwareHashes = [ordered]@{
@@ -101,7 +101,7 @@ foreach ($entry in $firmwareHashes.GetEnumerator()) { Copy-Item -LiteralPath (Jo
 if($Backend -eq 'mt7925'){Copy-Item -LiteralPath (Join-Path $sourceFirmware 'LICENCE.mediatek') -Destination (Join-Path $output 'firmware\LICENCE.mediatek')}
 foreach ($folder in @('licenses', 'design-sources')) { Copy-Tree (Join-Path $appRoot $folder) (Join-Path $output $folder) }
 [IO.Directory]::CreateDirectory((Join-Path $output 'assets')) | Out-Null
-foreach ($asset in @('xiatiao-airdrop.png', 'xiatiao-airdrop.ico')) { Copy-Item -LiteralPath (Join-Path $appRoot "assets\$asset") -Destination (Join-Path $output "assets\$asset") }
+foreach ($asset in @('xiatiao-airdrop.png', 'xiatiao-airdrop.ico', 'airdrop_invite.wav')) { Copy-Item -LiteralPath (Join-Path $appRoot "assets\$asset") -Destination (Join-Path $output "assets\$asset") }
 foreach ($script in @('install-xiatiao.ps1', 'uninstall-xiatiao.ps1')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination (Join-Path $output "scripts\$script") }
 
 # Ship the actual edited source of every component beside the binaries.
@@ -138,7 +138,7 @@ $manifest = [ordered]@{
     product = 'XiatiaoAirDrop'
     createdUtc = [DateTime]::UtcNow.ToString('o')
     radioBackend = $Backend
-    sourceRuntime = $(if($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-r39'})
+    sourceRuntime = $(if($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-r40'})
     sourceReceiver = 'source/airdrop'
     files = $files
 }

@@ -8,62 +8,56 @@
 
 **Send and receive files with AirDrop on Windows.**
 
-By **Dy1an-Zou** · **0.2.5 experimental preview**
+By **Dy1an-Zou** · **0.2.10 experimental preview**
 
-[Features](#features) · [Installer](#installer) · [How to use](#how-to-use) · [Hardware requirements](#hardware-requirements) · [Development and builds](#development-and-builds) · [Credits and licenses](#credits-and-licenses)
+[Features](#features) · [Download](#download) · [How to use](#how-to-use) · [Hardware requirements](#hardware-requirements) · [Development and builds](#development-and-builds) · [Credits and licenses](#credits-and-licenses)
 
 </div>
 
 > [!IMPORTANT]
-> **0.2.5 clears successfully sent files from the queue and adds file drag and drop in both directions.**
-> Separate MT7925 and RTL8852CE installers require the matching experimental driver to be configured first.
-> **RTL8852CE is still untested on hardware. Hardware support is unchanged.**
-> [0.2.5 downloads and bilingual release notes](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5) · [Hardware guide](docs/HARDWARE.md) · [RTL8852CE setup](docs/RTL8852CE.md)
+> **Version 0.2.10 requires a dedicated MT7925 adapter with the matching experimental driver already installed.**
+> AirDrop is on by default for new profiles. Existing profiles keep their saved setting. While AirDrop is on, the app automatically saves files and web links from nearby devices without asking for confirmation. Closing the window leaves the receiver running in the tray. Turn off AirDrop when you’re done.
+>
+> [Download for MT7925 x64](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.10/Airdrop-for-Windows-0.2.10-MT7925-x64.zip) · [Install or uninstall](docs/INSTALL.md#english) · [Release notes](docs/releases/v0.2.10.md) · [Earlier RTL8852CE preview](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5)
 
-Move photos from your phone to your PC, or send files from your PC to your iPhone. Once enabled, the app stays in the system tray. Open its window whenever you want to accept a transfer, manage received files, or send something.
+Move photos from your iPhone to your PC or send files back to your iPhone. This release tunes MT7925 transfers and unpacks files as they arrive to reduce disk I/O. This version fixes a startup issue caused by stale firewall rules after a Windows restart. If the radio helper disconnects after the receiver is ready, the app tries to reconnect once.
 
 ## Features
 
 | Feature | What it does |
 | --- | --- |
-| Receive files | Choose your PC in the iPhone share sheet, then accept the transfer in the Windows app. |
-| Send files | Select local files and a nearby device. Transfer begins after the recipient accepts; you can follow its progress or cancel. The receiving device tested so far is an iPhone. |
-| File drag and drop | Drop files from Explorer to queue them; drag received files into applications that accept file drops. Successful transfers remove their batch from the queue; failures and cancellation keep it. |
+| Receive files | Choose your PC in the iPhone share sheet. A chime signals an incoming transfer. The main window shows the newest files when it finishes. The app saves web links as shortcuts without opening them. |
+| Send files | Select files and a nearby device. Once the recipient accepts, you can follow the transfer or cancel it. |
+| File drag and drop | Drop files from Explorer to queue them, or drag received files into other apps. A successful transfer clears its batch from the queue. Failed or cancelled transfers keep their files for retry. |
 | Device name and save location | Set the name nearby devices see and the folder where received files are saved. |
 | System tray and startup | Start hidden at sign-in and keep running in the tray after closing the window. |
 | File management | Drag a selection rectangle from empty space, use Ctrl / Shift for multiple selection or Ctrl+A to select all, and scroll automatically near the edges. Right-click to open, locate, copy, remove a record, or move a file to the Recycle Bin. |
 | Connection status | See the actual startup steps as they run. Switches include animated transitions. |
-| Chinese and English interface | Switch languages immediately and keep your preference. Status and help text update with it; your file names stay unchanged. |
+| Chinese and English interface | Switch languages immediately and keep your preference. Status and help text update with it. File names stay unchanged. |
 
-Removing a record or clearing the history only changes the list; the original files remain. Moving files to the Recycle Bin requires confirmation. If the destination does not support the Recycle Bin, the app keeps the files instead of permanently deleting them.
+Removing a record or clearing the history leaves the original files in place. Moving files to the Recycle Bin requires confirmation. If the destination does not support the Recycle Bin, the app keeps the files.
 
 ## Interface preview
 
-These are off-screen renders of the actual 0.2.3 WPF interface with sample files and device names. The header language selector and both language layouts have been checked. Real-device testing is described under “What has been verified” below.
+These images show the 0.2.3 WPF interface with sample files and device names. The incoming transfer panel looks different in 0.2.10 because the receiver now accepts files automatically.
 
 **Main window**
 
-![Main window preview: connection settings, incoming transfers, and received files](docs/images/main-en.png)
+![Connection settings, incoming transfers and received files in the main window](docs/images/main-en.png)
 
 **Send window**
 
-![Send window preview: selected files and nearby devices](docs/images/send-en.png)
+![Selected files and nearby devices in the send window](docs/images/send-en.png)
 
-## Installer
+## Download
 
-[Download 0.2.5](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5) and choose the package for your dedicated adapter:
+[Airdrop-for-Windows-0.2.10-MT7925-x64.zip](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.10/Airdrop-for-Windows-0.2.10-MT7925-x64.zip) includes the app, corresponding source for the native components, and installation and removal scripts. The [release page](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.10) also provides `SHA256SUMS.txt` and `START-HERE.md`. There is no EXE installer for this release.
 
-| Package | Hardware and verification scope |
-| --- | --- |
-| `Airdrop-for-Windows-0.2.5-MT7925-Setup-x64.exe` | Exact ID `PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00`. Historical image transfers succeeded in both directions; the local 0.2.5 update and receiver startup after reboot were confirmed. |
-| `Airdrop-for-Windows-0.2.5-RTL8852CE-Preview-Setup-x64.exe` | `PCI\VEN_10EC&DEV_C852`. Native components are unchanged from 0.2.4; **still untested on hardware**. [Prerequisites](docs/RTL8852CE.md). |
-| `Airdrop-for-Windows-0.2.5-Source.zip` | Project sources, tests and four pinned corresponding-source archives for the RTL upstream components. |
+1. If an older version is installed, turn off AirDrop, exit from the system tray and follow its [original removal instructions](https://github.com/Dy1an-Zou/Airdrop-for-Windows/blob/v0.2.5/docs/INSTALL.md#english). Version 0.2.10 does not support in-place upgrades. Your received files and preferences are preserved.
+2. Verify the ZIP and extract it into an empty folder. Open PowerShell 7 as administrator and run `.\scripts\install-xiatiao.ps1` from the extracted folder. The script does not install the adapter driver.
+3. Launch **Airdrop for Windows** from the Start menu without administrator privileges. Keep the ZIP for its removal script.
 
-Checksums and a validation record are included. **Cross-backend upgrades are rejected.**
-
-Setup deploys the app and runtime files. It does not install drivers, change test-signing or other security settings, or restart Windows. Exit the app from the tray before updating. Neither new EXE installer has fresh-PC installation or live uninstall acceptance.
-
-See the [installation guide](docs/INSTALL.md#english) for prerequisites, accepted upgrades, data preservation and removal.
+See the [installation guide](docs/INSTALL.md#english) for details. RTL8852CE users can find the [0.2.5 community preview](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5) and its [prerequisites](docs/RTL8852CE.md) separately. The project has yet to test that preview on physical RTL hardware.
 
 ## How to use
 
@@ -71,9 +65,9 @@ These steps assume the dedicated adapter, driver, and complete runtime environme
 
 ### iPhone → Windows
 
-1. Open Airdrop for Windows, enable the connection, and choose a device name and save location.
+1. Open Airdrop for Windows, choose a device name and save location, then check that AirDrop is on.
 2. Enable Wi-Fi and Bluetooth on the iPhone, select a photo or file, and choose **Share → AirDrop**.
-3. Select the PC, then choose **Accept (接收)** in the Windows app. The file appears in the received-files list when the transfer finishes.
+3. Select your PC. The Windows app accepts the transfer automatically, shows progress and displays the received files when the transfer finishes.
 
 ### Windows → iPhone
 
@@ -85,33 +79,21 @@ If the device does not appear, keep its AirDrop screen open and search again. Cl
 
 ## What has been verified
 
-- **0.2.5 implementation checks:** 34 file-interaction checks, 10 UI checks and 3 language checks passed. Packaged application checks include a local HTTPS/CPIO file-transfer loopback; all 3 targeted outgoing-queue fault variants were detected. Both installers have embedded-file and matching-backend upgrade checks.
-- **MT7925:** historical iPhone-to-Windows photo reception and Windows-to-iPhone single-image transfer were confirmed separately. The local installation was updated to 0.2.5 and its driver and receiver started after reboot. Phone transfers and actual drops into Codex or other applications were not repeated this round.
-- **RTL8852CE:** no physical adapter is available. Discovery, transfers, actual installation, shutdown/restart and sleep/wake remain untested.
+We checked the file manifests and SHA-256 hashes for the 0.2.10 application and source files. We did not perform a fresh installation on a new PC, an actual uninstall or a phone transfer for this release.
 
-MT7925 buffer allocation failed during this round; a later reboot exposed Code 52 because test signing was inactive. Restoring test signing and rebooting recovered service startup. This release does not fix the underlying allocation issue.
-
-Dropping folders, Contacts Only, verification-code pairing and 30-day temporary contacts are not supported. Coverage of Apple models, OS versions, file types and long-running stability is incomplete.
-
-See the [0.2.5 bilingual release notes](docs/releases/v0.2.5.md), [historical RTL validation record](docs/RTL8852CE-VALIDATION.md) and [build guide](docs/BUILD.md).
+Dropping folders, Contacts Only, verification-code pairing and 30-day temporary contacts remain unsupported. See the [0.2.10 release notes](docs/releases/v0.2.10.md) and [earlier RTL validation record](docs/RTL8852CE-VALIDATION.md).
 
 ## Hardware requirements
 
-**RTL8852CE:** a dedicated PCIe `10EC:C852` adapter, Windows 11 x64 build 26100+, and the pinned upstream experimental driver and required privileges. See the [RTL8852CE guide](docs/RTL8852CE.md) for all prerequisites. This release does not add support for RTL8852AE, RTL8852BE, Realtek USB, Intel, or Broadcom adapters.
+- **Windows 11 x64, build 26100 or later**, with .NET Desktop Runtime 10 x64.
+- **One dedicated MediaTek MT7925 PCIe adapter** matching `PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00`.
+- The matching experimental driver and test-signing environment already configured. The dedicated adapter cannot also provide regular Wi-Fi internet access while using this driver. See [hardware requirements](docs/HARDWARE.md) (Chinese).
 
-**MT7925:**
-
-- **Windows x64**; the current driver INF requires **build 26100 or later**.
-- A **dedicated MediaTek MT7925 PCIe adapter** matching `PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00`.
-- The experimental driver, matching wireless backend and Wintun virtual interface, and a driver test-signing environment configured by the developer.
-
-While running the experimental driver, this dedicated adapter does not provide a normal Wi-Fi internet connection. The verified configuration uses 2.4 GHz channel 6. Support has not been established for other hardware, channels, or system configurations.
-
-The source repository does not contain signed drivers, signing certificates, private keys, firmware, or a Python runtime. Building the desktop window does not configure the wireless environment automatically. See [hardware and runtime requirements](docs/HARDWARE.md) (Chinese).
+The default is 2.4 GHz channel 6. Only PCs configured locally for indoor use in mainland China with a specific Mac can try 5 GHz channel 149. The app checks that Mac’s available time slots at startup and keeps the same channel throughout a transfer.
 
 ## Development and builds
 
-On Windows x64 with .NET SDK 10, build the desktop component with:
+On Windows x64 with .NET SDK 10, run the following command to build the desktop app.
 
 ```powershell
 dotnet build .\app\XiatiaoAirDrop.csproj -c Release
@@ -132,7 +114,7 @@ Settings, transfer history, and runtime identity files are stored in `%LOCALAPPD
 
 ## Credits and licenses
 
-This project builds on the work of these projects and authors:
+We thank the following projects and contributors.
 
 | Project | Contribution |
 | --- | --- |

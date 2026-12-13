@@ -41,8 +41,8 @@
     }
   ],
   "pinned_native_artifacts": {
-    "awdld.exe": "cc4cc3bdffb8ae3ed18dd9d7d7056fd1769ba1e55b9338619a2eb552d5f29130",
-    "winawdl_mt7925.exe": "79e1bc7422c699cd6b0dfd378c9c910dc1d6d3654d748aa904e7232e9f880df2",
+    "awdld.exe": "f0227d3345ca5ca4f564a531ddee2c2c6f512f88840057a2f23ae9f16e4a4d6a",
+    "winawdl_mt7925.exe": "7dd05c8c66dc1c125f737e4b5c0e1bbbec3108896cc172dcf26be828e1b973e4",
     "signed_mt7925_bringup.sys": "938148d69b14c911c18c4c7a9ef00703ad5625e46d876143b8f887df6762aafb"
   },
   "kernel_kit": {

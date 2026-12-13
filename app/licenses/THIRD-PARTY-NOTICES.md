@@ -23,6 +23,8 @@ OWL 的 hashmap 文件保留 Elliot C Back、Pete Warden、Milan Stute 的原始
 
 ## 对应源码
 
+0.2.10 的 MT7925 ZIP 随附 `source/` 中的完整公开源码和构建脚本。桌面程序、AWDL 和无线组件沿用 0.2.10 本机安装版的二进制。公开源码保留工具链参数和匿名测试数据。组件摘要见 `source/docs/DEPENDENCIES.json`，逐文件摘要见安装包根目录的 `runtime-manifest.json`。下列旧版冻结记录供追溯使用。
+
 本仓库包含实际使用的 AWDL、用户态无线进程、驱动、Python 引擎和桌面应用源文件。仓库根的 `docs/PROVENANCE.json` 记录原冻结源包与公开整理副本之间的逐文件摘要和变动；`docs/DEPENDENCIES.json` 记录本机已验证原生二进制的摘要。
 
 0.2.3 公开整理包含个人标识中性化、工具链路径参数化、公共文档和定稿图标。0.2.4 候选另外增加桌面和安装器的 RTL 后端选择与校验，原生 RTL 二进制直接取自固定上游发行包，没有重新编译或修改。离线验证范围见 `docs/RTL8852CE-VALIDATION.md`，RTL 实机尚未验证。重新分发自行修改后的 GPL 组件时，应同时提供与该发行版相应的实际源码、构建入口和许可证，不能只提供上游项目链接。
