@@ -22,7 +22,8 @@ public partial class XiatiaoWindow : Window
         InitializeComponent();
         DataContext = model;
         FileDropInput.Attach(this, model.Sender, () => SendClicked(this, new RoutedEventArgs()));
-        _ = new ReceivedFileDrag(FileList, message => _model.ReportFileError(message));
+        _ = new ReceivedFileDrag(FileList, _model.ReportFileError, _model.ClearTransientFileError);
+        Activated += (_, _) => FileMarqueeSelection.FindChild<ShelfPanel>(FileList)?.RefreshVisible();
         L.Changed += LanguageChanged;
         Closed += (_, _) => L.Changed -= LanguageChanged;
         IsVisibleChanged += (_, _) => { if (!IsVisible) _sendWindow?.Close(); };
@@ -32,6 +33,7 @@ public partial class XiatiaoWindow : Window
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.DecodePixelWidth = 320;
             bitmap.UriSource = new Uri(artwork, UriKind.Absolute);
             bitmap.EndInit();
             bitmap.Freeze();

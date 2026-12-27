@@ -19,6 +19,7 @@ public sealed class OutgoingFile
 {
     public string FullPath { get; init; } = "";
     public long Bytes { get; init; }
+    internal string? Identity { get; init; }
     public string FileName => Path.GetFileName(FullPath);
     public string SizeText => Bytes >= 1048576 ? $"{Bytes / 1048576d:0.#} MB" : $"{Bytes / 1024d:0.#} KB";
 }
@@ -31,7 +32,8 @@ public sealed class SenderController : Observable
     private ApplePeer? _selected;
     private string? _transferId;
     private OutgoingFile[] _sendingFiles = Array.Empty<OutgoingFile>();
-    private bool _wanted, _cancelRequested;
+    private readonly List<FileStream> _pinned = new();
+    private bool _wanted, _cancelRequested, _startingSearch;
     private string _targetName = "";
     public ObservableCollection<OutgoingFile> Files { get; } = new();
     public ObservableCollection<ApplePeer> Peers { get; } = new();
@@ -85,7 +87,9 @@ public sealed class SenderController : Observable
             if ((info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) throw new IOException("请选择普通文件：" + info.Name);
             if (!names.Add(info.Name)) throw new IOException("本次文件中有重名，请分开发送：" + info.Name);
             if (known.Count > 256) throw new IOException("一次最多选择 256 个文件。请分批发送。");
-            added.Add(new OutgoingFile { FullPath = full, Bytes = info.Length });
+            using var source = FileIdentity.Open(full, null, capture: true);
+            if (source.Length > FileIdentity.MaxSendBytes) throw new IOException(FileIdentity.TooLarge);
+            added.Add(new OutgoingFile { FullPath = full, Bytes = source.Length, Identity = FileIdentity.Read(source) });
         }
         foreach (var file in added) Files.Add(file);
     }
@@ -102,17 +106,17 @@ public sealed class SenderController : Observable
     {
         _wanted = true;
         if (!IsReady) { SetStatus("等待 AirDrop 开启", "请先在主窗口打开 AirDrop，开启后会自动搜索。", false); return; }
-        if (IsLooking) return;
+        if (IsLooking || _startingSearch) return;
         Protect(() =>
         {
             _command(new { @do = "look", on = true });
-            IsLooking = true; Changed(nameof(IsLooking));
+            _startingSearch = true;
             if (!IsSending) SetStatus("正在搜索 Apple 设备", "正在启动附近设备发现…", true);
         });
     }
     public void EndLooking()
     {
-        _wanted = false;
+        _wanted = false; _startingSearch = false;
         if (IsReady) Protect(() => _command(new { @do = "look", on = false }));
         IsLooking = false; Peers.Clear(); SelectedPeer = null; Changed(nameof(IsLooking));
         if (!IsSending) SetStatus("搜索已停止", "点击搜索，重新查找附近的 Apple 设备。", false);
@@ -121,20 +125,33 @@ public sealed class SenderController : Observable
     {
         IsReady = ready; Changed(nameof(IsReady)); Changed(nameof(CanSend));
         if (ready) { if (_wanted) BeginLooking(); else if (!IsSending) SetStatus("选择文件和接收设备", "打开搜索，查找附近的 Apple 设备。", false); return; }
-        IsLooking = false; Peers.Clear(); SelectedPeer = null; Changed(nameof(IsLooking));
+        _startingSearch = false; IsLooking = false; Peers.Clear(); SelectedPeer = null; Changed(nameof(IsLooking));
         if (IsSending) Finish("发送已中断", "AirDrop 连接已关闭，未确认发送完成。", false);
         else SetStatus("AirDrop 尚未就绪", "请在主窗口打开 AirDrop。", false);
     }
     private void Send()
     {
         if (!CanSend) return;
-        foreach (var file in Files) if (!File.Exists(file.FullPath)) throw new IOException("文件已移动或删除：" + file.FileName);
+        try
+        {
+            foreach (var file in Files)
+            {
+                if (file.Bytes > FileIdentity.MaxSendBytes) throw new IOException(FileIdentity.TooLarge);
+                _pinned.Add(FileIdentity.Open(file.FullPath, file.Identity));
+            }
+        }
+        catch { ReleaseFiles(); throw; }
         var id = Guid.NewGuid().ToString("N");
         _sendingFiles = Files.ToArray();
         _targetName = SelectedPeer!.Name; _transferId = id; _cancelRequested = false; Progress = 0;
         SetStatus("正在连接「" + _targetName + "」", "正在发送接收请求…", true); NotifyTransfer();
-        try { _command(new { @do = "send", id, peer = SelectedPeer.Id, files = _sendingFiles.Select(x => x.FullPath).ToArray() }); }
-        catch { _transferId = null; _sendingFiles = Array.Empty<OutgoingFile>(); NotifyTransfer(); throw; }
+        try { _command(new { @do = "send", id, peer = SelectedPeer.Id, files = _sendingFiles.Select(x => x.FullPath).ToArray(), identities = _sendingFiles.Select(x => x.Identity).ToArray() }); }
+        catch { ReleaseFiles(); _transferId = null; _sendingFiles = Array.Empty<OutgoingFile>(); NotifyTransfer(); throw; }
+    }
+    internal void ReleaseFiles()
+    {
+        foreach (var file in _pinned) file.Dispose();
+        _pinned.Clear();
     }
     private void Cancel()
     {
@@ -148,7 +165,7 @@ public sealed class SenderController : Observable
         switch (type)
         {
             case "peer":
-                if (!IsReady || !IsLooking) return;
+                if (!IsReady || !_wanted || (!IsLooking && !_startingSearch)) return;
                 var id = Text(message, "id"); var name = Text(message, "name");
                 if (id.Length == 0 || name.Length == 0 || Peers.Any(x => x.Id == id)) return;
                 Peers.Add(new ApplePeer { Id = id, Name = name, Model = Text(message, "model", "Apple 设备") });
@@ -160,7 +177,9 @@ public sealed class SenderController : Observable
                 if (!IsSending && IsLooking && Peers.Count == 0) SetStatus("正在搜索 Apple 设备", "设备暂时离开，正在继续搜索…", true);
                 break;
             case "looking":
-                IsLooking = IsReady && message.TryGetProperty("on", out var on) && on.ValueKind == JsonValueKind.True;
+                _startingSearch = false;
+                IsLooking = IsReady && _wanted && message.TryGetProperty("on", out var on) && on.ValueKind == JsonValueKind.True;
+                if (!IsLooking) { Peers.Clear(); SelectedPeer = null; }
                 Changed(nameof(IsLooking));
                 if (IsSending) break;
                 if (IsLooking)
@@ -168,7 +187,7 @@ public sealed class SenderController : Observable
                     var beacon = message.TryGetProperty("beacon", out var b) && b.ValueKind == JsonValueKind.True;
                     SetStatus(Peers.Count > 0 ? "找到附近设备" : "正在搜索 Apple 设备", beacon ? "请让接收设备保持解锁，并将 AirDrop 设为“所有人”。" : "蓝牙发现未启动，请在 Apple 设备上保持 AirDrop 页面打开。", Peers.Count == 0);
                 }
-                else SetStatus("搜索已停止", Text(message, "why", "点击搜索，重新查找附近设备。"), false);
+                else SetStatus("搜索已停止", Text(message, "why") == "search_unavailable" ? "搜索启动失败，请重新搜索。" : Text(message, "why", "点击搜索，重新查找附近设备。"), false);
                 break;
             case "unwilling":
                 if (!IsSending && message.TryGetProperty("count", out var count) && count.TryGetInt32(out var n) && n > 0)
@@ -195,6 +214,8 @@ public sealed class SenderController : Observable
     }
     private static string FailureDetail(string reason) => reason switch
     {
+        "too_large" => FileIdentity.TooLarge,
+        "changed" => FileIdentity.Changed,
         "gone" => "接收设备已离开，请重新搜索并选择设备。",
         "same_name" => "文件名重复，请将同名文件分开发送。",
         "not_a_file" or "unreadable" => "文件无法读取，可能已移动、删除或被占用。",
@@ -210,6 +231,7 @@ public sealed class SenderController : Observable
     {
         // Remove only this acknowledged batch, while editing is still locked.
         // An upload, cancellation or failed transfer must leave files available for retry.
+        ReleaseFiles();
         if (success) foreach (var file in _sendingFiles) Files.Remove(file);
         _sendingFiles = Array.Empty<OutgoingFile>();
         _transferId = null; _cancelRequested = false; SetStatus(status, detail, false); NotifyTransfer();
@@ -218,8 +240,12 @@ public sealed class SenderController : Observable
     private void NotifyTransfer() { Changed(nameof(IsSending)); Changed(nameof(CanSend)); Changed(nameof(CanEditFiles)); Changed(nameof(Progress)); }
     private void SetStatus(string status, string detail, bool indeterminate)
     {
+        bool title = _status != status, body = _detail != detail, mode = indeterminate != IsIndeterminate;
         _status = status; _detail = detail; IsIndeterminate = indeterminate;
-        Changed(nameof(StatusText)); Changed(nameof(DetailText)); Changed(nameof(IsIndeterminate)); Changed(nameof(Progress));
+        if (title) Changed(nameof(StatusText));
+        if (body) Changed(nameof(DetailText));
+        if (mode) Changed(nameof(IsIndeterminate));
+        Changed(nameof(Progress));
     }
     internal void RefreshLanguage()
     {

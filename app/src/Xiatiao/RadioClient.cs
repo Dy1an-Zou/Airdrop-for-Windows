@@ -2,6 +2,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -10,10 +12,46 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Winawdl.Xiatiao;
 
+// Only the protected radio helper selects a port. Each session installs one
+// inbound TCP rule for its selected port, including after a Windows reservation.
+internal static class ReceiverPorts
+{
+    internal const int Preferred = 8771;
+    private static readonly int[] Candidates = [Preferred, 18771, 28771];
+    internal static bool Allowed(int port) => Candidates.Contains(port);
+
+    internal static Socket Reserve()
+    {
+        foreach (var port in Candidates)
+        {
+            var socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                socket.DualMode = false;
+                socket.ExclusiveAddressUse = true;
+                socket.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
+                return socket;
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.AccessDenied or SocketError.AddressAlreadyInUse)
+            { socket.Dispose(); }
+            catch { socket.Dispose(); throw; }
+        }
+        throw new IOException("接收端口均不可用，请稍后重新开启 AirDrop。");
+    }
+
+    internal static int Read(JsonElement state)
+    {
+        if (state.TryGetProperty("port", out var number) && number.ValueKind == JsonValueKind.Number &&
+            number.TryGetInt32(out var port) && Allowed(port)) return port;
+        throw new IOException("无线助手返回了无效的接收端口。");
+    }
+}
+
 /// <summary>The unelevated UI talks only to the installed, same-user radio task.</summary>
 public sealed class RadioClient : IRadioControl
 {
     public const string TaskName = "XiatiaoAirDrop-Radio";
+    public int ReceiverPort { get; private set; } = ReceiverPorts.Preferred;
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private NamedPipeClientStream? _pipe;
@@ -113,8 +151,9 @@ public sealed class RadioClient : IRadioControl
                 throw new IOException("无法验证无线助手进程");
             using var server = Process.GetProcessById(checked((int)pid));
             var expected = Path.Combine(RadioHost.InstallFolder, "XiatiaoAirDrop.exe");
+            using var self = Process.GetCurrentProcess();
             if (!string.Equals(Native.ProcessImage(server.Id), expected, StringComparison.OrdinalIgnoreCase) ||
-                server.SessionId != Process.GetCurrentProcess().SessionId)
+                server.SessionId != self.SessionId)
                 throw new UnauthorizedAccessException("无线助手不属于已安装的当前会话");
             _writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
             _ = ReadAsync(pipe);
@@ -176,8 +215,9 @@ public sealed class RadioClient : IRadioControl
             // a queued START must never overtake a later STOP request.
             var command = _requested ? "start" : "stop";
             if (command == "start") _radioMayBeRunning = true;
-            await writer.WriteLineAsync(JsonSerializer.Serialize(new { command }).AsMemory(), _lifetime.Token);
-            await writer.FlushAsync(_lifetime.Token);
+            // Only fixed verbs cross this pipe. AutoFlush commits the complete line.
+            var frame = command == "start" ? "{\"command\":\"start\"}" : "{\"command\":\"stop\"}";
+            await writer.WriteLineAsync(frame.AsMemory(), _lifetime.Token);
         }
         catch
         {
@@ -199,11 +239,13 @@ public sealed class RadioClient : IRadioControl
                 if (_disposed || !ReferenceEquals(_pipe, pipe)) return;
                 using var document = JsonDocument.Parse(line);
                 var state = document.RootElement.GetProperty("state").GetString() ?? "error";
-                if (state is not ("off" or "starting" or "on" or "stopping" or "error"))
+                if (state is not ("off" or "starting" or "on" or "stopping" or "error" or "channel" or "retry"))
                     throw new IOException("无线助手返回了无效状态");
                 var detail = document.RootElement.GetProperty("detail").GetString() ?? "";
                 // Server progress cannot undo a newer user request to stop.
-                if (!_requested && state is ("on" or "starting")) continue;
+                if (!_requested && state is ("on" or "starting" or "channel" or "retry")) continue;
+                if (state == "channel" && detail is not ("auto/6" or "auto/149" or "fixed/6" or "fixed/149")) continue;
+                if (state == "on") ReceiverPort = ReceiverPorts.Read(document.RootElement);
                 if (state == "off") _radioMayBeRunning = false;
                 StateChanged?.Invoke(state, detail);
             }

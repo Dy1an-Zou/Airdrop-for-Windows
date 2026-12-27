@@ -39,14 +39,16 @@ internal static class RadioBackendChecks
             Expect(mt.RadioArguments(@"C:\Program Files\XiatiaoAirDrop").Contains("--fixed-channel"));
             Expect(mt.AwdlArguments[1] == "6" && !mt.Pins.ContainsKey("runtime/winawdl_radio.exe"));
             Expect(mt.AwdlArguments.SequenceEqual(new[] { "-c", "6", "-r", "-t", "54" }));
-            Expect(mt.ChannelArguments("bin", 6).SequenceEqual(mt.RadioArguments("bin")));
-            Expect(mt.ChannelArguments("bin", 149).SequenceEqual(new[] { "--run", "--firmware", Path.Combine("bin", "firmware"), "--country", "CN", "--environment", "1", "--channel", "149", "--power-half-dbm", "44", "--fixed-channel" }));
-            Expect(rtl.ChannelArguments("bin", 149).SequenceEqual(rtl.RadioArguments("bin")));
-            Expect(RadioBackend.PeerWindowUsable(1, 2, true));
-            Expect(!RadioBackend.PeerWindowUsable(1, 1, true));
-            Expect(RadioBackend.PeerWindowUsable(1, 1, false));
-            Expect(!RadioBackend.PeerWindowUsable(1, 0, false));
-            Expect(!RadioBackend.PeerWindowUsable(15, 2, false));
+            Expect(mt.ChannelArguments("bin", false).SequenceEqual(mt.RadioArguments("bin")));
+            Expect(mt.ChannelArguments("bin", true).SequenceEqual(new[] { "--run", "--firmware", Path.Combine("bin", "firmware"), "--country", "CN", "--environment", "1", "--channel", "6", "--power-half-dbm", "44", "--auto-channel" }));
+            Expect(rtl.ChannelArguments("bin", true).SequenceEqual(rtl.RadioArguments("bin")));
+            Expect(mt.SessionArguments(true).SequenceEqual(new[] { "-c", "6", "-r", "-t", "54", "-A" }));
+            Expect(mt.SessionArguments(false).SequenceEqual(mt.AwdlArguments));
+            Expect(rtl.SessionArguments(true).SequenceEqual(rtl.AwdlArguments));
+            Expect(DaemonProcess.ConfirmedChannel("06:45:58 INFO : auto channel confirmed 149") == 149);
+            Expect(DaemonProcess.ConfirmedChannel("06:45:58 INFO : auto channel confirmed 6") == 6);
+            Expect(DaemonProcess.ConfirmedChannel("06:45:58 INFO : auto channel confirmed 44") == null);
+            Expect(DaemonProcess.ConfirmedChannel("06:45:58 INFO : peer auto channel confirmed 149") == null);
             const string instance = @"PCI\VEN_10EC&DEV_C852&SUBSYS_12345678&REV_01\6&ABC&0&0020";
             Expect(RadioBackend.ValidateRealtekInstance(instance) == instance);
             foreach (var bad in new[] { instance.Replace("C852", "B852"), instance.Replace("10EC", "14C3"), instance + "'", instance + "\\other", instance.Replace("12345678", "1234"), @"PCI\VEN_10EC&DEV_C852" })

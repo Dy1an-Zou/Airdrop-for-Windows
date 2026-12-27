@@ -61,12 +61,30 @@ inline Bytes pinned_image(const std::filesystem::path& path,const std::string& e
 inline Bytes firmware_bundle(const std::filesystem::path& folder) {
   auto patch=pinned_image(folder/L"WIFI_MT7925_PATCH_MCU_1_1_hdr.bin","8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1");
   auto ram=pinned_image(folder/L"WIFI_RAM_CODE_MT7925_1_1.bin","23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120");
-  Bytes p(16);put32(p,0,0x3546574d);put32(p,4,1);put32(p,8,uint32_t(patch.size()));put32(p,12,uint32_t(ram.size()));
+  Bytes p;p.reserve(16+patch.size()+ram.size());p.resize(16);
+  put32(p,0,0x3546574d);put32(p,4,1);put32(p,8,uint32_t(patch.size()));put32(p,12,uint32_t(ram.size()));
   p.insert(p.end(),patch.begin(),patch.end());p.insert(p.end(),ram.begin(),ram.end());return p;
 }
+
+// Owned by one Device. DeviceIoControl is synchronous and call() holds the
+// mutex through decoding. A Reply owns its record; no span escapes the lock.
+class ReplyBuffer {
+  std::array<uint8_t,PollBytes> bytes_{};
+public:
+  std::span<uint8_t> output(uint32_t operation) {
+    return std::span<uint8_t>(bytes_).first(operation==Poll?PollBytes:ReplyBytes);
+  }
+  Reply received(uint32_t operation,size_t count) {
+    auto view=output(operation);
+    if(count>view.size())throw std::runtime_error("driver returned excess bytes");
+    // The untouched tail may still hold the previous packet.
+    return decode(view.first(count),operation);
+  }
+};
 class Device {
   HANDLE handle_=INVALID_HANDLE_VALUE;
   std::mutex mutex_;
+  ReplyBuffer replies_;
 public:
   Device() {
     const auto path=find_device();
@@ -88,12 +106,11 @@ public:
   Reply call(uint32_t operation,std::span<const uint8_t> input={}) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if(operation<Start || operation>Address || input.size()>56+2*8*1024*1024)throw std::runtime_error("invalid driver request");
-    Bytes out(operation==Poll?PollBytes:ReplyBytes);DWORD count=0;
+    auto out=replies_.output(operation);DWORD count=0;
     DWORD code=CTL_CODE(FILE_DEVICE_UNKNOWN,operation,METHOD_BUFFERED,operation==Status?FILE_READ_DATA:FILE_READ_DATA|FILE_WRITE_DATA);
     if(!DeviceIoControl(handle_,code,input.empty()?nullptr:const_cast<uint8_t*>(input.data()),static_cast<DWORD>(input.size()),
         out.data(),static_cast<DWORD>(out.size()),&count,nullptr))throw win_error("MT7925 control");
-    if(count>out.size())throw std::runtime_error("driver returned excess bytes");
-    out.resize(count);return decode(out,operation);
+    return replies_.received(operation,count);
   }
 };
 } // namespace mt7925

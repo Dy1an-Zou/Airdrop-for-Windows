@@ -9,6 +9,41 @@
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="UiStyles.xaml"/></ResourceDictionary.MergedDictionaries>
+            <ControlTemplate x:Key="LiveBadge" TargetType="ContentControl">
+                <local:LivePhotoPreview Background="Transparent">
+                    <Button HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4" Cursor="Hand" FocusVisualStyle="{StaticResource KeyboardFocus}"
+                            AutomationProperties.Name="{local:Loc '播放或停止实况照片'}" ToolTip="{local:Loc '点击播放，或按住缩略图预览实况照片'}">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Badge" Background="#D5292923" Padding="7,3" CornerRadius="10">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path x:Name="Play" Data="M0,0 L7,4 L0,8 Z" Fill="White" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <TextBlock Text="{local:Loc '实况'}" Foreground="White" FontSize="11" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Badge" Property="Background" Value="{StaticResource AccentBrush}"/></Trigger>
+                                    <DataTrigger Binding="{Binding IsPlaying, RelativeSource={RelativeSource AncestorType=local:LivePhotoPreview}}" Value="True">
+                                        <Setter TargetName="Play" Property="Data" Value="M0,0 H8 V8 H0 Z"/>
+                                    </DataTrigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </local:LivePhotoPreview>
+            </ControlTemplate>
+            <Style x:Key="OptionalLivePreview" TargetType="ContentControl">
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="IsTabStop" Value="False"/>
+                <Setter Property="Template" Value="{x:Null}"/>
+                <Setter Property="Visibility" Value="Collapsed"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsLivePhoto}" Value="True">
+                        <Setter Property="Template" Value="{StaticResource LiveBadge}"/>
+                        <Setter Property="Visibility" Value="Visible"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
         </ResourceDictionary>
     </Window.Resources>
     <Window.InputBindings>
@@ -40,7 +75,10 @@
                 <Grid Margin="0,0,18,12">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                     <StackPanel Margin="0,0,20,0">
-                        <TextBlock Text="{Binding StatusText}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <WrapPanel>
+                            <TextBlock Text="{Binding StatusText}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock Text="{Binding ChannelText}" Style="{StaticResource SecondaryText}" Margin="12,4,0,0" VerticalAlignment="Center"/>
+                        </WrapPanel>
                         <TextBlock Text="{Binding StatusDetail}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Margin="0,6,0,0"/>
                     </StackPanel>
                     <ToggleButton x:Name="AirDropSwitch" Grid.Column="1" IsChecked="{Binding IsEnabled, Mode=TwoWay}" Style="{StaticResource Switch}"
@@ -91,9 +129,16 @@
             </StackPanel>
         </Border>
 
-        <Border Grid.Row="2" Background="#FBEDE7" BorderBrush="#D8A796" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,12,0,0"
+        <Border x:Name="ErrorBanner" Grid.Row="2" Background="#FBEDE7" BorderBrush="#D8A796" BorderThickness="1" CornerRadius="8" Padding="14,6,6,6" Margin="0,12,0,0"
                 Visibility="{Binding HasError, Converter={StaticResource BoolVisibility}}">
-            <TextBlock Text="{Binding ErrorText}" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive"/>
+            <DockPanel>
+                <Button x:Name="DismissErrorButton" DockPanel.Dock="Right" Command="{Binding DismissErrorCommand}"
+                        Content="×" FontSize="18" Style="{StaticResource QuietButton}" Padding="9,2" MinWidth="32" MinHeight="32"
+                        Margin="8,0,0,0" VerticalAlignment="Top" ToolTip="{local:Loc '关闭提示'}" AutomationProperties.Name="{local:Loc '关闭提示'}"/>
+                <ScrollViewer MaxHeight="88" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding ErrorText}" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive"/>
+                </ScrollViewer>
+            </DockPanel>
         </Border>
 
         <!-- Incoming transfer progress. -->
@@ -130,10 +175,11 @@
                 </Grid>
                 <TextBlock x:Name="FileSelectionSummary" Grid.Row="1" Text="{local:Loc '空白处框选 · 文件可拖出 · 拖入文件发送'}" Style="{StaticResource SecondaryText}" Margin="1,0,8,11" TextWrapping="Wrap"/>
                 <AdornerDecorator Grid.Row="2">
-                <ListBox x:Name="FileList" ItemsSource="{Binding Files}" SelectionMode="Extended" local:FileMarqueeSelection.Enabled="True"
+                <local:ReceivedListBox x:Name="FileList" ItemsSource="{Binding Files}" SelectionMode="Extended" local:FileMarqueeSelection.Enabled="True"
                          Background="Transparent" BorderThickness="0" Padding="0,3,5,0"
                          ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.CanContentScroll="False" ItemContainerStyle="{StaticResource FileSelectionTile}"
+                         ScrollViewer.CanContentScroll="True" ItemContainerStyle="{StaticResource FileSelectionTile}"
+                         VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
                          SelectionChanged="FileSelectionChanged" PreviewMouseRightButtonDown="FileRightButtonDown"
                          MouseDoubleClick="FileDoubleClicked" PreviewKeyDown="FileKeyDown"
                          AutomationProperties.Name="{local:Loc '已接收文件，多选列表'}">
@@ -143,14 +189,16 @@
                             <MenuItem x:Name="RevealFileMenu" Header="{local:Loc '在文件夹中显示'}" Click="RevealSelectedClicked"/>
                             <Separator/>
                             <MenuItem x:Name="CopyFilesMenu" Header="{local:Loc '复制文件'}" Click="CopySelectedClicked" InputGestureText="Ctrl+C"/>
+                            <MenuItem x:Name="CopyStillsMenu" Header="{local:Loc '仅复制静态照片'}" Click="CopyStillsClicked" Visibility="Collapsed"/>
                             <MenuItem x:Name="CopyPathsMenu" Header="{local:Loc '复制路径'}" Click="CopyPathsClicked" InputGestureText="Ctrl+Shift+C"/>
                             <MenuItem x:Name="CopyToMenu" Header="{local:Loc '复制到…'}" Click="CopyToClicked"/>
                             <Separator/>
+                            <MenuItem x:Name="ConfirmFilesMenu" Header="{local:Loc '重新确认文件'}" Click="ConfirmFilesClicked"/>
                             <MenuItem x:Name="RemoveHistoryMenu" Header="{local:Loc '从记录中移除'}" Click="RemoveSelectedClicked"/>
                             <MenuItem x:Name="RecycleFilesMenu" Header="{local:Loc '移到回收站…'}" Click="RecycleSelectedClicked" InputGestureText="Delete"/>
                         </ContextMenu>
                     </ListBox.ContextMenu>
-                        <ListBox.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ListBox.ItemsPanel>
+                        <ListBox.ItemsPanel><ItemsPanelTemplate><local:ShelfPanel/></ItemsPanelTemplate></ListBox.ItemsPanel>
                         <ListBox.ItemTemplate>
                             <DataTemplate>
                                         <StackPanel>
@@ -161,24 +209,25 @@
                                                         <TextBlock Text="{local:Loc '文件'}" FontSize="11" TextAlignment="Center" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0"/>
                                                     </StackPanel>
                                                     <Image Source="{Binding Thumbnail}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality">
-                                                        <Image.Style><Style TargetType="Image"><Style.Triggers><DataTrigger Binding="{Binding Exists}" Value="False"><Setter Property="Opacity" Value="0.45"/></DataTrigger></Style.Triggers></Style></Image.Style>
+                                                        <Image.Style><Style TargetType="Image"><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Opacity" Value="0.45"/></DataTrigger></Style.Triggers></Style></Image.Style>
                                                     </Image>
+                                                    <ContentControl Style="{StaticResource OptionalLivePreview}"/>
                                                 </Grid>
                                             </Border>
                                             <TextBlock Text="{Binding FileName}" FontSize="13" FontWeight="Medium" TextTrimming="CharacterEllipsis" Margin="0,7,0,0"/>
                                             <TextBlock Text="{Binding SizeText}" Style="{StaticResource SecondaryText}" Margin="0,2,0,0"/>
                                             <Grid Margin="0,2,0,0">
                                             <TextBlock Text="{Binding TimeText}" TextTrimming="CharacterEllipsis">
-                                                <TextBlock.Style><Style TargetType="TextBlock" BasedOn="{StaticResource SecondaryText}"><Style.Triggers><DataTrigger Binding="{Binding Exists}" Value="False"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
+                                                <TextBlock.Style><Style TargetType="TextBlock" BasedOn="{StaticResource SecondaryText}"><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
                                             </TextBlock>
                                             <TextBlock Text="{local:Loc '文件已移动或删除'}" Foreground="{StaticResource ErrorBrush}" FontSize="11">
-                                                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Exists}" Value="False"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
+                                                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
                                             </TextBlock>
                                             </Grid>
                                         </StackPanel>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
-                </ListBox>
+                </local:ReceivedListBox>
                 </AdornerDecorator>
                 <StackPanel Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,24,20,35" IsHitTestVisible="False">
                     <StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Files.Count}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>

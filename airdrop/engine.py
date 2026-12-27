@@ -6,7 +6,7 @@ and looks for receivers only while told to, because looking wakes every Apple
 device in Bluetooth range.
 
 Commands: {"do": "look", "on": true}, {"do": "send", "id": ..., "peer": ...,
-"files": [...]}, {"do": "cancel", "id": ...}, {"do": "answer", "id": ...,
+"files": [...], "identities": [...]}, {"do": "cancel", "id": ...}, {"do": "answer", "id": ...,
 "accept": true}, {"do": "set", "name": ..., "folder": ..., "ask": ...},
 {"do": "quit"}. The end of the input is a quit as well."""
 import argparse
@@ -27,6 +27,7 @@ import identity
 import mdns
 import netif
 import receiver
+import cpio
 import sender
 import transfer
 
@@ -85,7 +86,7 @@ class Settings:
         self.port = args.port
         self.flags = args.flags
         self.max_receive_percent = args.max_receive_percent
-        self.redact = False
+        self.redact = True
         self.interface_index = 0
 
     def public(self):
@@ -223,7 +224,15 @@ class Incoming(receiver.Watcher):
 
     def stored(self, token, names):
         self.events.say('stored', id=token.key, folder=token.folder or self.settings.dest,
-                        names=names, live=transfer.live_photos(names))
+                        names=names, live=transfer.live_photos(names),
+                        identities=[getattr(item, 'identity', None) for item in names])
+
+    def links_refused(self, limit):
+        self.events.say('link_limit', limit=limit)
+
+    def link_failed(self, token, names, total, folder):
+        self.events.say('link_failed', id=token.key, names=names, total=total, folder=folder,
+                        identities=[getattr(item, 'identity', None) for item in names])
 
     def upload_failed(self, token, reason):
         self.events.say('lost', id=token.key, reason=reason)
@@ -281,8 +290,7 @@ class Receiving:
                 self.stop()
                 self._say(False, str(error))
                 return False
-        logging.info('receiving as %s on port %d into %s', self.settings.name,
-                     self.settings.port, self.settings.dest)
+        logging.info('receiving on port %d', self.settings.port)
         self._say(True)
         return True
 
@@ -335,6 +343,10 @@ class Looking:
     def link(self, scope, address=None):
         """Called with the adapter's index when the link comes up, and with
         None when it goes down."""
+        # The desktop resubmits an open search after "receiving: true".
+        # A previous interface must not start a new search before that reply.
+        if self._scope is not None:
+            self.wanted.clear()
         self._halt()
         self._scope = scope
         self._address = address
@@ -343,7 +355,8 @@ class Looking:
 
     def look(self, on):
         if on == self.wanted.is_set():
-            return
+            if not on or self._scope is None or (self._thread and self._thread.is_alive()):
+                return
         if on:
             self.wanted.set()
             if self._scope is not None:
@@ -379,13 +392,8 @@ class Looking:
                 self._reconcile(self.fixed, scope, stop)
             return
         try:
-            browser = mdns.Browser(receiver.SERVICE_TYPE, scope)
-        except OSError as error:
-            logging.warning('cannot look for receivers: %s', error)
-            self.events.say('looking', on=False, why=str(error))
-            return
-        try:
-            with sender.Beacon(stop=stop) as beacon:
+            with contextlib.closing(mdns.Browser(receiver.SERVICE_TYPE, scope)) as browser, \
+                    sender.Beacon(stop=stop) as beacon:
                 if stop.is_set():
                     return
                 self.events.say('looking', on=True, beacon=beacon.on, why=beacon.said)
@@ -393,8 +401,15 @@ class Looking:
                     browser.poll()
                     self._reconcile(browser.instances.devices(PEER_SILENCE_SECONDS),
                                     scope, stop)
-        finally:
-            browser.close()
+        except (OSError, ValueError, RuntimeError) as error:
+            logging.warning('cannot look for receivers: %s', type(error).__name__)
+            if not stop.is_set():
+                stop.set()
+                self.wanted.clear()
+                with self._lock:
+                    self._peers.clear()
+                self._say_shy(0)
+                self.events.say('looking', on=False, why='search_unavailable')
 
     def _reconcile(self, located, scope, stop):
         now = time.monotonic()
@@ -437,10 +452,10 @@ class Looking:
         try:
             found = sender.receiver_identity(peer.address, peer.port, scope, self.context)
         except sender.Unwilling as error:
-            logging.info('a receiver at %s refuses this computer: %s', peer.address, error)
+            logging.info('receiver unavailable: %s', type(error).__name__)
             found = None
         except sender.Unreachable as error:
-            logging.info('a receiver at %s does not answer yet: %s', peer.address, error)
+            logging.info('discovery failed: %s', type(error).__name__)
             found = False
         with self._lock:
             peer.probing = False
@@ -517,7 +532,7 @@ class Sending:
         self._watches = {}
         self._threads = {}
 
-    def start(self, key, peer_key, paths, scope):
+    def start(self, key, peer_key, paths, scope, identities=None):
         def failed(reason, detail=None):
             self.events.say('send', id=key, state='failed', reason=reason, detail=detail)
 
@@ -535,14 +550,18 @@ class Sending:
             failed('gone')
             return
         try:
-            files = sender.outgoing(paths)
+            files = sender.outgoing(paths, identities)
+            total = sender.archive_bytes(files)
+        except cpio.CpioError:
+            failed('too_large')
+            return
         except sender.Unsendable as error:
             failed(error.kind, str(error))
             return
         except OSError as error:
             failed('unreadable', str(error))
             return
-        watch = SendWatch(self.events, key, sender.archive_bytes(files))
+        watch = SendWatch(self.events, key, total)
         with self._lock:
             self._watches[key] = watch
             worker = threading.Thread(target=self._run,
@@ -574,6 +593,8 @@ class Sending:
                                      self.settings.name, files, watch)
             watch.checkpoint()
             watch.state(outcome, done=watch.total if outcome == sender.SENT else None)
+        except sender.FileChanged:
+            watch.state('failed', reason='changed')
         except sender.Cancelled:
             watch.state('cancelled')
         except TimeoutError:
@@ -663,7 +684,7 @@ class Engine:
                 refused['folder'] = str(error)
         if 'ask' in command:
             self.settings.ask = bool(command['ask'])
-        self.events.say('settings', refused=refused, **self.settings.public())
+        self.events.say('settings', id=command.get('id'), refused=refused, **self.settings.public())
 
     def handle(self, command):
         """Carry out one command; False for the one that ends the engine."""
@@ -700,7 +721,8 @@ class Engine:
             with self._lock:
                 self.looking.look(command['on'])
         elif do == 'send':
-            self.sending.start(command['id'], command['peer'], command['files'], self.scope)
+            self.sending.start(command['id'], command['peer'], command['files'], self.scope,
+                               command.get('identities', []))
         elif do == 'cancel':
             self.sending.cancel(str(command.get('id')))
         elif do == 'answer':
@@ -727,7 +749,7 @@ def parse_args(argv):
                         default=socket.gethostname().split('.')[0])
     parser.add_argument('--model', type=receiver.valid_model, default=receiver.DEFAULT_MODEL)
     parser.add_argument('--outdir', dest='dest', type=receiver.valid_dir,
-                        default=receiver.valid_dir('~/Downloads'))
+                        default='~/Downloads')
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument('--take-all', dest='ask', action='store_false',
                         help='store what anyone sends without asking')
@@ -753,7 +775,7 @@ def main(argv=None):
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding='utf-8')
     logging.basicConfig(level=logging.DEBUG if args.trace else logging.INFO,
-                        stream=sys.stderr, format='%(asctime)s %(levelname)s %(message)s')
+                        stream=sys.stderr, format='XAT %(asctime)s %(levelname)s %(message)s')
     events = Events(sys.stdout)
     try:
         engine = Engine(args, events)

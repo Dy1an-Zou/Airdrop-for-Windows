@@ -50,7 +50,7 @@ internal static class UiChecks
             drag.Begin(start, ModifierKeys.None); drag.Update(end); Expect(0, 1);
             AppChecks.Save(window, 860, 900, Path.Combine(folder, "marquee.png")); drag.Finish();
             if (!((TextBlock)window.FindName("FileSelectionSummary")).Text.Contains("2")) throw new Exception("选择数没有同步");
-            results.Add("actual WrapPanel containers: drag selects two files and updates summary");
+            results.Add("actual shelf containers: drag selects two files and updates summary");
             drag.Begin(end, ModifierKeys.None); drag.Update(start); Expect(0, 1); drag.Finish();
             results.Add("reverse direction gives same selection");
             list.UnselectAll(); list.SelectedItems.Add(model.Files[1]); list.SelectedItems.Add(model.Files[2]);

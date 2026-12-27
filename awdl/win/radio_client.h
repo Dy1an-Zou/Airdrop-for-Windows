@@ -18,6 +18,9 @@ void radio_client_close(struct radio_client *client);
  * windows.h out of this header. */
 void *radio_client_rx_event(const struct radio_client *client);
 uint8_t radio_client_channel(const struct radio_client *client);
+/* MT7925 automatic mode only. 0: applied; 1: confirmed unchanged; -1:
+ * unconfirmed, so the caller must abandon this radio generation. */
+int radio_client_tune(struct radio_client *client, uint8_t channel);
 /* How wide a channel the radio receives on, in MHz. */
 uint8_t radio_client_width_mhz(const struct radio_client *client);
 

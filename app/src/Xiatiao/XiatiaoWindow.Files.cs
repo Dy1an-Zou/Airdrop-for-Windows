@@ -34,14 +34,29 @@ public partial class XiatiaoWindow
             FileSelectionSummary.Text = L.F(_fileSummaryTemplate, _fileSummaryArguments);
     }
 
-    private ReceivedItem[] SelectedFiles() => FileList.SelectedItems.Cast<ReceivedItem>()
-        .Where(_model.Files.Contains).ToArray();
+    private ReceivedItem[] SelectedFiles()
+    {
+        var selected = FileList.SelectedItems.Cast<ReceivedItem>();
+        return FileList.SelectedItems.Count < 16
+            ? selected.Where(_model.Files.Contains).ToArray()
+            : selected.Where(_model.Files.ToHashSet().Contains).ToArray();
+    }
 
     private void FileSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (FileSelectionSummary is null || _fileOperationBusy) return;
+        _model.ClearTransientFileError();
+        if (e.AddedItems.Count == 1 && e.AddedItems[0] is ReceivedItem file) file.RefreshAvailability();
+        else if (e.AddedItems.Count > 1) FileMarqueeSelection.FindChild<ShelfPanel>(FileList)?.RefreshVisible();
+        ShowSelectionSummary();
+    }
+
+    private void ShowSelectionSummary()
+    {
         var count = FileList.SelectedItems.Count;
-        if (count > 0) SetFileSummary("已选择 {0} 个文件 · 可拖出或右键操作", count);
+        if (FileList.SelectedItems.Cast<ReceivedItem>().Any(f => f.IsLivePhoto))
+            SetFileSummary("实况拖出照片和 MOV · 按住 Alt 拖出仅取照片");
+        else if (count > 0) SetFileSummary("已选择 {0} 个文件 · 可拖出或右键操作", count);
         else SetFileSummary("空白处框选 · 文件可拖出 · 拖入文件发送");
     }
 
@@ -59,12 +74,16 @@ public partial class XiatiaoWindow
         var selected = SelectedFiles();
         var available = selected.Length > 0 && selected.All(file => File.Exists(file.FullPath));
         OpenFileMenu.IsEnabled = RevealFileMenu.IsEnabled = !_fileOperationBusy && available && selected.Length == 1;
-        CopyFilesMenu.IsEnabled = CopyToMenu.IsEnabled = RecycleFilesMenu.IsEnabled = !_fileOperationBusy && available;
+        CopyFilesMenu.IsEnabled = CopyToMenu.IsEnabled = RecycleFilesMenu.IsEnabled = !_fileOperationBusy && available && selected.All(f => f.Exists);
+        CopyStillsMenu.Visibility = selected.Length > 0 && selected.All(f => f.IsLivePhoto) ? Visibility.Visible : Visibility.Collapsed;
+        CopyStillsMenu.IsEnabled = !_fileOperationBusy && available;
+        ConfirmFilesMenu.IsEnabled = !_fileOperationBusy && selected.Any(file => File.Exists(file.FullPath));
         CopyPathsMenu.IsEnabled = RemoveHistoryMenu.IsEnabled = !_fileOperationBusy && selected.Length > 0;
     }
 
     private void FileDoubleClicked(object sender, MouseButtonEventArgs e)
     {
+        if (e.OriginalSource is DependencyObject origin && LivePhotoPreview.IsPlayButton(origin)) return;
         if (_fileOperationBusy || e.ChangedButton != MouseButton.Left || e.OriginalSource is not DependencyObject source ||
             ItemsControl.ContainerFromElement(FileList, source) is not ListBoxItem { DataContext: ReceivedItem file }) return;
         _model.OpenFileCommand.Execute(file);
@@ -73,6 +92,7 @@ public partial class XiatiaoWindow
 
     private void FileKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.OriginalSource is DependencyObject origin && LivePhotoPreview.IsPlayButton(origin)) return;
         if (e.Key == Key.Escape && FileMarqueeSelection.Cancel(FileList)) { e.Handled = true; return; }
         if (_fileOperationBusy) return;
         var control = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
@@ -94,19 +114,58 @@ public partial class XiatiaoWindow
     private void RevealSelectedClicked(object sender, RoutedEventArgs e)
     { var selected = SelectedFiles(); if (!_fileOperationBusy && selected.Length == 1) _model.ShowFileCommand.Execute(selected[0]); }
 
-    private void CopySelectedClicked(object sender, RoutedEventArgs e) => FileAction(() =>
+    internal static (ReceivedItem[] Original, ReceivedItem[] Current) ReviewFiles(ReceivedItem[] selected)
+    {
+        var pairs = new List<(ReceivedItem Original, ReceivedItem Current)>();
+        foreach (var file in selected)
+        {
+            try
+            {
+                var copy = FileIdentity.Capture(file.FullPath, file.ReceivedAt);
+                if (file.LiveVideo is { } video)
+                {
+                    var movie = FileIdentity.Capture(video.FullPath, video.ReceivedAt);
+                    if (file.Identity == copy.Identity && video.Identity == movie.Identity)
+                        copy.LiveGroup = movie.LiveGroup = file.LiveGroup;
+                    if (LivePhotos.Group([copy, movie]).Count != 1) continue;
+                }
+                pairs.Add((file, copy));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return (pairs.Select(p => p.Original).ToArray(), pairs.Select(p => p.Current).ToArray());
+    }
+
+    private void ConfirmFilesClicked(object sender, RoutedEventArgs e) => FileAction(() =>
     {
         var selected = SelectedFiles();
         if (selected.Length == 0) return;
+        var (original, current) = ReviewFiles(selected);
+        if (current.Length == 0) throw new IOException("所选文件均无法核实，接收记录未更改。");
+        var text = L.F("将这 {0} 条记录关联到原路径上现有的文件？请先核实文件内容。此操作不移动或删除磁盘文件。", current.Length);
+        if (current.Any(x => x.IsLivePhoto)) text += Environment.NewLine + L.T("实况照片会同时核实照片和 MOV。");
+        if (current.Length != selected.Length)
+            text += Environment.NewLine + L.F("另有 {0} 条记录无法核实，将保持原样。", selected.Length - current.Length);
+        if (MessageBox.Show(this, text, L.T("重新确认文件"), MessageBoxButton.OKCancel,
+            MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK)
+            _model.ConfirmFiles(original, current);
+    });
+
+    private void CopySelectedClicked(object sender, RoutedEventArgs e) => CopyOriginals(false);
+    private void CopyStillsClicked(object sender, RoutedEventArgs e) => CopyOriginals(true);
+    private void CopyOriginals(bool stillOnly) => FileAction(() =>
+    {
+        var selected = LivePhotos.Expand(SelectedFiles(), stillOnly).ToArray();
+        if (selected.Length == 0) return;
         var paths = new StringCollection();
-        paths.AddRange(selected.Select(file => ReceivedFileActions.RegularFile(file.FullPath)).ToArray());
+        paths.AddRange(selected.Select(FileIdentity.VerifiedPath).ToArray());
         Clipboard.SetFileDropList(paths);
         SetFileSummary("已复制 {0} 个文件，可粘贴到文件夹", selected.Length);
     });
 
     private void CopyPathsClicked(object sender, RoutedEventArgs e) => FileAction(() =>
     {
-        var selected = SelectedFiles();
+        var selected = LivePhotos.Expand(SelectedFiles()).ToArray();
         if (selected.Length == 0) return;
         Clipboard.SetText(string.Join(Environment.NewLine, selected.Select(file => file.FullPath)));
         SetFileSummary("已复制 {0} 个文件路径", selected.Length);
@@ -119,18 +178,34 @@ public partial class XiatiaoWindow
         if (selected.Length == 0) return;
         var picker = new Microsoft.Win32.OpenFolderDialog { Title = L.T("将所选文件复制到"), Multiselect = false };
         if (picker.ShowDialog(this) != true) return;
-        SetFileOperationBusy(true, "正在复制 {0} 个文件…", selected.Length);
+        await CopyToFolderAsync(selected, picker.FolderName);
+    }
+
+    internal async Task CopyToFolderAsync(ReceivedItem[] selected, string destination)
+    {
+        if (_fileOperationBusy || selected.Length == 0) return;
+        SetFileOperationBusy(true, "正在复制 {0} 个文件…", LivePhotos.Expand(selected).Count());
         var copied = 0;
         try
         {
             await Task.Run(() =>
             {
-                foreach (var file in selected) { ReceivedFileActions.CopyTo(file.FullPath, picker.FolderName); copied++; }
+                foreach (var file in selected)
+                {
+                    if (file.IsLivePhoto) ReceivedFileActions.CopyLivePhoto(file, destination, () => copied++);
+                    else { ReceivedFileActions.CopyTo(file, destination); copied++; }
+                }
             });
+            _model.ClearTransientFileError();
             SetFileSummary("已复制 {0} 个文件；同名文件自动保留两份", copied);
         }
         catch (Exception error) when (FileError(error))
-        { _model.ReportFileError("已复制 {0} 个文件。其余文件复制失败：{1}", copied, error); }
+        {
+            ShowSelectionSummary();
+            foreach (var file in selected) file.RefreshAvailability();
+            if (copied == 0) _model.ReportFileError(error);
+            else _model.ReportFileError("已复制 {0} 个文件。其余文件复制失败：{1}", copied, error);
+        }
         finally { SetFileOperationBusy(false); }
     }
 
@@ -139,16 +214,20 @@ public partial class XiatiaoWindow
         if (_fileOperationBusy) return;
         var selected = SelectedFiles();
         if (selected.Length == 0) return;
-        _model.RemoveHistory(selected);
-        SetFileSummary("已移除 {0} 条记录，磁盘文件仍保留", selected.Length);
+        if (_model.RemoveHistory(selected))
+            SetFileSummary("已移除 {0} 条记录，磁盘文件仍保留", selected.Length);
+        else ShowSelectionSummary();
     }
 
     private async void RecycleSelectedClicked(object sender, RoutedEventArgs e)
     {
         if (_fileOperationBusy) return;
-        var selected = SelectedFiles();
+        var rows = SelectedFiles();
+        var selected = LivePhotos.Expand(rows).ToArray();
         if (selected.Length == 0) return;
-        if (MessageBox.Show(this, L.F("将选中的 {0} 个文件移到回收站？\n对应记录也会移除。", selected.Length), L.T("移到回收站"),
+        var question = L.F("将选中的 {0} 个文件移到回收站？\n对应记录也会移除。", selected.Length);
+        if (rows.Any(f => f.IsLivePhoto)) question += Environment.NewLine + L.T("实况照片的照片和 MOV 都会移到回收站。");
+        if (MessageBox.Show(this, question, L.T("移到回收站"),
                 MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) != MessageBoxResult.OK) return;
         var owner = new WindowInteropHelper(this).Handle;
         SetFileOperationBusy(true, "正在移到回收站…");
@@ -158,7 +237,12 @@ public partial class XiatiaoWindow
         {
             try
             {
-                foreach (var file in selected) { RecycleFiles.Move(file.FullPath, owner); recycled.Add(file); }
+                foreach (var row in rows)
+                {
+                    if (row.LiveVideo is { } movie) FileIdentity.VerifiedPath(movie);
+                    RecycleFiles.Move(row, owner); recycled.Add(row);
+                    if (row.LiveVideo is { } clip) { RecycleFiles.Move(clip, owner); recycled.Add(clip); }
+                }
                 completion.SetResult(null);
             }
             catch (Exception error) { completion.SetResult(error); }
@@ -168,9 +252,17 @@ public partial class XiatiaoWindow
         try
         {
             var error = await completion.Task;
-            _model.RemoveHistory(recycled);
-            SetFileSummary("已将 {0} 个文件移到回收站", recycled.Count);
-            if (error is not null) _model.ReportFileError("已处理 {0} 个文件，其余文件保留：{1}", recycled.Count, error);
+            if (recycled.Count == 0) ShowSelectionSummary();
+            else SetFileSummary("已将 {0} 个文件移到回收站", recycled.Count);
+            var historySaved = _model.RemoveRecycled(recycled);
+            if (!historySaved)
+                foreach (var file in rows) file.RefreshAvailability();
+            if (error is not null)
+            {
+                if (recycled.Count == 0) _model.ReportFileError(error);
+                else if (historySaved) _model.ReportFileError("已处理 {0} 个文件，其余文件保留：{1}", recycled.Count, error);
+                else _model.ReportFileError(error);
+            }
         }
         finally { SetFileOperationBusy(false); }
     }
@@ -193,8 +285,7 @@ public partial class XiatiaoWindow
     private void FileAction(Action action)
     {
         if (_fileOperationBusy) return;
-        try { action(); }
-        catch (Exception error) when (FileError(error)) { _model.ReportFileError(error.Message); }
+        _model.FileAction(action);
     }
 
     private static bool FileError(Exception error) => error is IOException or UnauthorizedAccessException or

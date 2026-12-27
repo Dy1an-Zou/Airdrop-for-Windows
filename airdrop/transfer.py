@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 import zlib
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 import cpio
@@ -300,24 +301,63 @@ def outline(value):
     return value
 
 
-def _dvzip_block(data):
-    packed = zlib.compress(data, DVZIP_LEVEL)
-    if len(packed) < len(data):
-        return len(packed).to_bytes(4, 'big') + packed
-    return (len(data) | DVZIP_STORED).to_bytes(4, 'big') + data
+def _looks_packed(data):
+    """Cheap hint for a full 16 KiB media block."""
+    # Random data normally has ~102 distinct bytes in this 130-byte sample.
+    # Repeated high-entropy records can pass that test. Check for repeated
+    # runs at the ends and in the middle before choosing the stored format.
+    middle = DVZIP_BLOCK_BYTES // 2
+    return (len(set(data[::127])) >= 86
+            and data.find(data[:32], 32) < 0
+            and data.find(data[-32:], 0, -32) < 0
+            and data.find(data[middle:middle + 32]) == middle)
 
 
-def encode_dvzip(pieces):
-    """Yield the stream in `pieces` as DVZip blocks, each compressed only if
-    that makes it smaller."""
+def _dvzip_block(data, media=False):
+    if not media or not _looks_packed(data):
+        packed = zlib.compress(data, DVZIP_LEVEL)
+        if len(packed) < len(data):
+            return len(packed).to_bytes(4, 'big') + packed
+    return b''.join(((len(data) | DVZIP_STORED).to_bytes(4, 'big'), data))
+
+
+def _archive_blocks(pieces):
+    """Join only the fragments that straddle two reads, never the whole stream."""
     held = bytearray()
     for piece in pieces:
-        held += piece
-        while len(held) >= DVZIP_BLOCK_BYTES:
-            yield _dvzip_block(bytes(held[:DVZIP_BLOCK_BYTES]))
-            del held[:DVZIP_BLOCK_BYTES]
+        start = 0
+        if held:
+            start = DVZIP_BLOCK_BYTES - len(held)
+            held.extend(piece[:start])
+            if len(held) < DVZIP_BLOCK_BYTES:
+                continue
+            yield bytes(held)
+            held.clear()
+        end = start + DVZIP_BLOCK_BYTES
+        while end <= len(piece):
+            # The input may be a view into a source's reusable buffer.
+            yield bytes(piece[start:end])
+            start, end = end, end + DVZIP_BLOCK_BYTES
+        if start < len(piece):
+            held.extend(piece[start:])
     if held:
-        yield _dvzip_block(bytes(held))
+        yield bytes(held)
+
+
+def encode_dvzip(pieces, *, media=False):
+    """Yield complete, independent DVZip blocks in original order."""
+    previous = None
+    shrinking = False
+    for index, block in enumerate(_archive_blocks(pieces)):
+        # Reuse only an exact repeat from this stream (e.g. padding). Each
+        # source read, cancellation check and progress update still happens.
+        if block != previous:
+            # Always try the header, the tail and at least every 2 MiB.
+            frame = _dvzip_block(block, media and not shrinking and
+                                 index % 128 != 0 and len(block) == DVZIP_BLOCK_BYTES)
+            shrinking = len(frame) * 100 <= DVZIP_BLOCK_BYTES * 99
+            previous = block if shrinking else None
+        yield frame
 
 
 def decode_dvzip(source, target, byte_limit, disk):
@@ -533,13 +573,74 @@ def live_photo_folder(pathname):
     return None
 
 
+class FileChanged(OSError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def windows_file_api():
+    """Cache only the Windows function bindings, never a handle or identity."""
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    ptr, dword = ctypes.c_void_p, ctypes.c_uint32
+    kernel.CreateFileW.restype = ptr
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, dword, dword, ptr, dword, dword, ptr]
+    kernel.CloseHandle.argtypes = [ptr]
+    kernel.GetFileInformationByHandle.argtypes = [ptr, ptr]
+    kernel.GetFileInformationByHandleEx.argtypes = [ptr, ctypes.c_int, ptr, dword]
+    return kernel
+
+
+def file_identity(source):
+    """Same open-handle identity and version fields as FileIdentity.Read."""
+    if os.name != 'nt':
+        st = os.fstat(source.fileno())
+        return f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}'
+    import ctypes
+    import msvcrt
+    kernel = windows_file_api()
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(source.fileno()))
+    info = (ctypes.c_uint32 * 13)()  # BY_HANDLE_FILE_INFORMATION
+    basic = (ctypes.c_uint64 * 5)()  # FILE_BASIC_INFO incl. attributes and padding
+    if (not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)) or
+            not kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic))):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if (not (info[11] or info[12])) or info[0] & 0x410:
+        raise FileChanged('unverifiable file')
+    return (f'{info[7]:08x}:{info[11]:08x}{info[12]:08x}:{basic[0]:016x}:'
+            f'{basic[2]:016x}:{basic[3]:016x}:{info[8]:08x}{info[9]:08x}')
+
+
+def _file_key(source):
+    try:
+        info = os.fstat(source.fileno())
+        if info.st_ino:
+            return info.st_dev, info.st_ino
+    except OSError:
+        pass
+    return None
+
+
+def _published_identity(path, created):
+    """Only bind a receipt to the file created by this transfer."""
+    if created is not None:
+        try:
+            with open(path, 'rb') as current:
+                if _file_key(current) == created:
+                    return file_identity(current)
+        except OSError:
+            pass
+    return None
+
+
 class Stored(str):
     """The name a file was stored under. `live_photo` is the folder the two
     files of a Live Photo came in, and None for any other file."""
 
-    def __new__(cls, name, live_photo=None):
+    def __new__(cls, name, live_photo=None, identity=None):
         stored = super().__new__(cls, name)
         stored.live_photo = live_photo
+        stored.identity = identity
         return stored
 
 
@@ -560,14 +661,39 @@ def live_photos(names):
     return pairs
 
 
-def free_number(dest, stem):
-    """The first number under which no file in dest has this stem, whatever
-    its extension; 0 stands for the bare stem."""
-    taken = {os.path.splitext(name)[0].casefold() for name in os.listdir(dest)}
-    for number in range(MAX_NAME_ATTEMPTS):
-        if numbered(stem, number).casefold() not in taken:
-            return number
-    raise FileExistsError(stem)
+class _BatchNames:
+    """Pick one suffix per Live Photo from a batch-local directory snapshot.
+
+    The snapshot is only a naming hint. open_new and _publish still arbitrate
+    actual collisions atomically, even if another process creates a file.
+    """
+    def __init__(self, dest):
+        self.dest = dest
+        self._taken = None
+        self._suffixes = {}
+
+    def choose(self, wanted, live_photo):
+        if not live_photo:
+            return wanted
+        if self._taken is None:
+            self._taken = {os.path.splitext(name)[0].casefold() for name in os.listdir(self.dest)}
+        stem, ext = os.path.splitext(wanted)
+        if live_photo in self._suffixes:
+            return stem + self._suffixes[live_photo] + ext
+        stem = stem.casefold()
+        for number in range(MAX_NAME_ATTEMPTS):
+            candidate = f'{stem}-{number}' if number else stem
+            if candidate not in self._taken:
+                return numbered(wanted, number)
+        raise FileExistsError(wanted)
+
+    def published(self, actual, wanted, live_photo):
+        if self._taken is not None:
+            stem = os.path.splitext(actual)[0]
+            self._taken.add(stem.casefold())
+            if live_photo and live_photo not in self._suffixes:
+                # Use the actual suffix if the first member raced a new file.
+                self._suffixes[live_photo] = stem[len(os.path.splitext(wanted)[0]):]
 
 
 def numbered(name, number):
@@ -577,7 +703,7 @@ def numbered(name, number):
 
 def _extract(archive, dest, budget, created):
     written = []
-    live_photo_numbers = {}
+    names = _BatchNames(dest)
     for entry in cpio.read_entries(archive):
         budget.count_member()
         logging.debug('archive member %r, %d bytes, %s', entry.pathname, entry.size,
@@ -594,16 +720,10 @@ def _extract(archive, dest, budget, created):
             raise UploadLimitError(
                 f'archive declares more than {budget.byte_limit} output bytes')
         wanted = safe_name(entry.pathname, 'file')
-        if live_photo:
-            # The still and the video share a stem, and keep sharing it when
-            # an earlier file has taken the name of one of them.
-            if live_photo not in live_photo_numbers:
-                live_photo_numbers[live_photo] = free_number(
-                    dest, os.path.splitext(wanted)[0])
-            wanted = numbered(wanted, live_photo_numbers[live_photo])
-        name, output = open_new(dest, wanted)
+        name, output = open_new(dest, names.choose(wanted, live_photo))
         created.append(name)
         with output:
+            names.published(name, wanted, live_photo)
             sink = ExtractedFileWriter(output, budget, name, dest)
             for block in entry.blocks():
                 sink.write(block)
@@ -646,10 +766,17 @@ def store_link(url, dest):
     parts = urlsplit(url)
     stem = '-'.join(p for p in (parts.netloc, parts.path.rstrip('/').rsplit('/', 1)[-1]) if p)
     name, f = open_new(dest, safe_name(stem, 'link') + '.url')
-    with f:
-        f.write(f'[InternetShortcut]\r\nURL={url}\r\n'.encode())
-    mark_as_downloaded(os.path.join(dest, name))
-    return name
+    try:
+        with f:
+            created = _file_key(f)
+            f.write(f'[InternetShortcut]\r\nURL={url}\r\n'.encode())
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(dest, name))
+        raise
+    target = os.path.join(dest, name)
+    mark_as_downloaded(target)
+    return Stored(name, identity=_published_identity(target, created))
 
 
 class StreamExtractor:
@@ -735,18 +862,16 @@ class StreamExtractor:
         # All members and the enclosing compressor have now been validated.
         # Only completed files ever acquire a user-visible final name.
         written = []
-        live_numbers = {}
+        names = _BatchNames(self.dest)
         with PUBLISH_LOCK:
             try:
-                for temporary, wanted, live_photo in self._staged:
-                    if live_photo:
-                        if live_photo not in live_numbers:
-                            stem = os.path.splitext(wanted)[0]
-                            live_numbers[live_photo] = free_number(self.dest, stem)
-                        wanted = numbered(wanted, live_numbers[live_photo])
+                for temporary, wanted, live_photo, created in self._staged:
+                    target = names.choose(wanted, live_photo)
                     mark_as_downloaded(temporary)
-                    stored = self._publish(temporary, wanted)
-                    written.append(Stored(stored, live_photo))
+                    stored = self._publish(temporary, target)
+                    stamp = _published_identity(os.path.join(self.dest, stored), created)
+                    written.append(Stored(stored, live_photo, stamp))
+                    names.published(stored, wanted, live_photo)
             except BaseException:
                 for name in reversed(written):
                     with contextlib.suppress(FileNotFoundError):
@@ -777,7 +902,7 @@ class StreamExtractor:
             with contextlib.suppress(OSError):
                 self._output.close()
             self._output = None
-        for temporary, _, _ in self._staged:
+        for temporary, _, _, _ in self._staged:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
         self._staged.clear()
@@ -820,7 +945,7 @@ class StreamExtractor:
                     if not self._block_stored:
                         raise ValueError('empty compressed block')
                     continue
-            piece = bytes(view[:self._block_left])
+            piece = view[:self._block_left]
             view = view[len(piece):]
             self._block_left -= len(piece)
             if self._block_stored:
@@ -852,6 +977,12 @@ class StreamExtractor:
         self.decoded += len(data)
         if self.decoded > self.byte_limit:
             raise UploadLimitError(f'decompressed archive exceeds {self.byte_limit}-byte limit')
+        # Most calls are wholly inside a single regular file, with no header,
+        # padding or end-of-file work. Keep the same bounded writer.
+        if self._sink and len(data) < self._entry_left:
+            self._sink.write(data)
+            self._entry_left -= len(data)
+            return
         view = memoryview(data)
         while len(view):
             if self._skip:
@@ -867,7 +998,7 @@ class StreamExtractor:
                 view = view[len(piece):]
                 self._entry_left -= len(piece)
                 if self._sink:
-                    self._sink.write(bytes(piece))
+                    self._sink.write(piece)
                 if not self._entry_left:
                     self._finish_entry()
                 continue
@@ -925,7 +1056,7 @@ class StreamExtractor:
             wanted = safe_name(name, 'file')
             output = tempfile.NamedTemporaryFile(mode='wb', dir=self.dest,
                                                  prefix='.airdrop-', suffix='.part', delete=False)
-            self._staged.append((output.name, wanted, live_photo))
+            self._staged.append((output.name, wanted, live_photo, _file_key(output)))
             self._output = output
             self._sink = ExtractedFileWriter(output, self.budget, wanted, self.dest)
         if size == 0:

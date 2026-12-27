@@ -1,8 +1,8 @@
 # 构建与打包
 
-0.2.10 的 MT7925 运行包使用已编译的桌面程序和原生组件。打包入口为 `app/scripts/package-xiatiao.ps1`，运行包内的 `scripts/install-xiatiao.ps1` 和 `scripts/uninstall-xiatiao.ps1` 负责安装和卸载。旧版 `app/installer/` 中的 EXE 安装器只适用于对应旧版。参阅[安装说明](INSTALL.md)、[更新记录](releases/v0.2.10.md)和[组件摘要](DEPENDENCIES.json)。
+当前源码为 [0.2.14](releases/v0.2.14.md)。MT7925 的两个用户态无线程序与桌面端配套使用，构建前请核对[当前组件摘要](DEPENDENCIES.json)。[安装说明](INSTALL.md)适用于已发布的 0.2.10 ZIP，旧包的组件摘要保存在 [0.2.10 来源记录](PROVENANCE.json)中。
 
-The 0.2.10 MT7925 ZIP uses the existing compiled desktop and native binaries. The packaging script collects files and generates the manifest. Use the [PowerShell installation guide](INSTALL.md#english) for this release. The EXE setup project targets older versions.
+The [0.2.14 source](releases/v0.2.14.md#english) requires the matching MT7925 user-mode binaries listed in [DEPENDENCIES.json](DEPENDENCIES.json). The [installation guide](INSTALL.md#english) covers the 0.2.10 ZIP. The EXE setup project targets older versions.
 
 ## 桌面应用
 
@@ -43,9 +43,9 @@ python .\driver\mt7925\build_driver.py --artifact-dir .\artifacts\kernel --compi
 
 ## 收发引擎
 
-`airdrop/` 为随运行版使用的 Python 源码，本次采用 0.2.9 收发引擎。部署版使用 Python 3.14.8 x64 embeddable；应用通过固定标准输入/输出协议启动 `engine.py`，接收和发送共享受控无线连接。`sender.py` 负责发现、请求确认和上传，`airdrop-beacon.ps1` 使用系统蓝牙接口辅助发现。不需要 pip 依赖。`receive_trial.py` 保留为早期单次传输诊断入口，桌面程序使用的是持续运行的 `engine.py`。
+请使用同一版本的 `airdrop/` 源码和 Python 3.14.8 x64 embeddable，无需额外的 pip 依赖。桌面程序通过标准输入和输出与持续运行的 `engine.py` 通信。`sender.py` 负责发现、请求确认和上传，`transfer.py` 负责编解码和接收文件落盘，`airdrop-beacon.ps1` 使用系统蓝牙接口辅助发现。
 
-`airdrop/pyproject.toml` 保留底层协议包自己的元数据版本，不作为桌面版本号；本次桌面应用版本为 0.2.10。
+桌面应用版本由 `app/XiatiaoAirDrop.csproj` 指定。`airdrop/pyproject.toml` 保留底层协议包自己的元数据版本。
 
 **0.2.0 历史检查：**当时的个人候选完成 48 项后端测试、4 项定向反例和本机真实 HTTPS 回环；桌面状态、临时文件复制与回收、接收集成检查通过，渲染绑定错误为 0。
 
@@ -73,7 +73,7 @@ python .\driver\mt7925\build_driver.py --artifact-dir .\artifacts\kernel --compi
 
 内部程序标识和默认安装目录仍为 `XiatiaoAirDrop` / `C:\Program Files\XiatiaoAirDrop`，显示名称为「Airdrop for Windows」。
 
-将运行目录中的文件以相对路径打成 ZIP，确保 `runtime-manifest.json` 在 ZIP 根目录。只压缩清单列出的文件和清单本身。说明文件与校验和放在包外。0.2.10 的公开源码沿用可配置的编译器路径和匿名测试数据，未在其他机器重建。
+将运行目录中的文件以相对路径打成 ZIP，确保 `runtime-manifest.json` 在 ZIP 根目录。只压缩清单列出的文件和清单本身。说明文件与校验和放在包外。本轮在同一台电脑的两个输出目录重建了两个无线程序，分别得到相同的 SHA-256。尚未验证其他电脑或不同工具链的构建结果。
 
 ## 0.2.3 单 EXE 安装器
 

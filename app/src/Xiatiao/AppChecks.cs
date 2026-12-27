@@ -88,7 +88,7 @@ internal static class AppChecks
         public void Dispose() { }
     }
 
-    private static void CheckRadioFault(string folder, List<string> results)
+    internal static void CheckRadioFault(string folder, List<string> results)
     {
         static void Drain() => Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
         static void PumpUntil(Func<bool> done)
@@ -108,11 +108,31 @@ internal static class AppChecks
         Drain();
         Expect(model.IsEnabled && radio.Starts == 1, "Switch must request START");
         var originalSettings = File.ReadAllBytes(settings);
+        radio.Emit("channel", "auto/6");
+        Drain();
+        Expect(model.ChannelText == "自动 · 2.4 GHz · 信道 6", "Display confirmed starting band");
+        radio.Emit("channel", "auto/149");
+        Drain();
+        using (var state = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, "runtime-state.json"))))
+            Expect(model.ChannelText == "自动 · 5 GHz · 信道 149" &&
+                state.RootElement.GetProperty("autoChannel").GetBoolean() &&
+                state.RootElement.GetProperty("channel").GetInt32() == 149 && radio.Starts == 1 && radio.Stops == 0,
+                "Channel changes must update the shelf without restarting the receiver");
+        radio.Emit("off", "过期回复");
+        Drain();
+        Expect(model.ChannelText.EndsWith("149"), "A late STOP must not erase the new confirmed channel");
         const string cause = "无线助手连接中断：fixture pipe";
         radio.Emit("disconnected", cause);
         Drain();
         Expect(!model.IsEnabled && !model.IsBusy && model.StatusText == "AirDrop 已暂停", "Disconnected receiver must reach a retryable terminal state");
+        radio.Emit("channel", "auto/149");
+        Drain();
+        Expect(model.ChannelText == "", "A disconnected receiver cannot display a stale channel");
         Expect(model.ErrorText == cause && radio.Stops == 1, "Cleanup must preserve the first fault and must not loop");
+        model.ReportFileError(new FileNotFoundException("missing", "offline.zip"));
+        Expect(model.ErrorText.Contains(cause) && model.ErrorText.Contains("offline.zip"), "A file action must not mask a radio fault");
+        model.DismissErrorCommand.Execute(null);
+        Expect(model.ErrorText == cause && model.HasError, "Dismissing a file alert must preserve the original radio fault");
         radio.Emit("on", "旧会话");
         model.HandleEvent(JsonSerializer.SerializeToElement(new { @event = "receiving", on = true }));
         Drain();
@@ -145,6 +165,22 @@ internal static class AppChecks
         var confirmed = normal.ShutdownAsync();
         PumpUntil(() => confirmed.IsCompleted);
         Expect(confirmed.GetAwaiter().GetResult(), "Normal quit needs a confirmed STOP");
+        radio = new FixtureRadio { ConfirmStop = true };
+        using (var fallback = new AppController(false, data, radio))
+        {
+            fallback.IsEnabled = true;
+            PumpUntil(() => radio.Starts == 1);
+            radio.Emit("retry", "fixture: automatic tuning unavailable");
+            PumpUntil(() => radio.Starts == 2);
+            radio.Emit("channel", "fixed/6");
+            Drain();
+            Expect(fallback.IsEnabled && fallback.ChannelText == "2.4 GHz · 信道 6" && radio.Stops == 1,
+                "An automatic failure can recover once on a confirmed fixed channel");
+            radio.Emit("retry", "fixture: second failure");
+            PumpUntil(() => radio.Starts > 2 || (!fallback.IsEnabled && !fallback.IsBusy));
+            Expect(radio.Starts == 2 && fallback.ChannelText == "", "A failed fallback must stop without a restart loop");
+        }
+        results.Add("automatic and fixed channel status, stale confirmations, one bounded recovery");
         radio = new FixtureRadio { ConfirmStop = true };
         using var recoverable = new AppController(false, data, radio);
         recoverable.IsEnabled = true;
@@ -198,12 +234,12 @@ internal static class AppChecks
         var src = Path.Combine(root, "original.txt"); File.WriteAllText(src, "retain original");
         var target = Path.Combine(root, "target"); Directory.CreateDirectory(target);
         File.WriteAllText(Path.Combine(target, "original.txt"), "retain destination");
-        var copy = ReceivedFileActions.CopyTo(src, target);
+        var copy = ReceivedFileActions.CopyTo(FileIdentity.Capture(src, DateTimeOffset.Now), target);
         if (copy == src || File.ReadAllText(copy) != "retain original" || File.ReadAllText(Path.Combine(target, "original.txt")) != "retain destination") throw new Exception("复制覆盖了已有内容");
         var sink = new RecycleFiles.RecycleSink();
         if (sink.PreDeleteItem(0, IntPtr.Zero) >= 0 || !sink.PermanentDeleteBlocked) throw new Exception("永久删除回退未拒绝");
         var disposable = Path.Combine(root, "recycle-fixture-" + Guid.NewGuid().ToString("N") + ".txt"); File.WriteAllText(disposable, "disposable offline check");
-        RecycleFiles.Move(disposable, IntPtr.Zero);
+        RecycleFiles.Move(FileIdentity.Capture(disposable, DateTimeOffset.Now), IntPtr.Zero);
         if (File.Exists(disposable) || !File.Exists(src)) throw new Exception("回收站操作未正确处理专用测试文件");
         results.Add("copy preserves source and existing destination; recycle COM accepted disposable fixture; permanent fallback vetoed");
     }
@@ -249,7 +285,7 @@ internal static class AppChecks
         if (sender.Files.Count != 1) throw new Exception("无效选择破坏了原文件列表");
         results.Add("duplicate outgoing names rejected atomically");
     }
-    private static void CheckTransfer(string folder, List<string> results)
+    internal static void CheckTransfer(string folder, List<string> results, int requestedPort = 0)
     {
         var receive = Path.Combine(folder, "loopback-received"); Directory.CreateDirectory(receive);
         var data = Path.Combine(folder, "loopback-state");
@@ -260,6 +296,8 @@ internal static class AppChecks
         receiver.Event += events.Add;
         receiver.Failed += text => events.Add(JsonSerializer.SerializeToElement(new { @event = "failed", reason = text }));
         using var model = new AppController(true);
+        model.Preview(false);
+        model.ReportFileError(new FileNotFoundException("missing", "old.zip"));
         JsonElement Wait(string expected)
         {
             var limit = DateTime.UtcNow.AddSeconds(25);
@@ -273,12 +311,24 @@ internal static class AppChecks
             }
             throw new TimeoutException("没有收到接收服务事件：" + expected);
         }
-        receiver.Start("虾条回环验证", receive, data, loopback: true, port: 0);
+        receiver.Start("虾条回环验证", receive, data, loopback: true, port: requestedPort);
         Process? sender = null;
         try
         {
             var ready = Wait("receiving");
             if (!ready.GetProperty("on").GetBoolean()) throw new IOException(ready.ToString());
+            if (requestedPort != 0 && ready.GetProperty("port").GetInt32() != requestedPort)
+                throw new IOException("The receiver did not bind the selected port");
+            var refused = receiver.ChangeAsync("name", "PC:Desk").GetAwaiter().GetResult();
+            var renamed = receiver.ChangeAsync("name", "-Local check").GetAwaiter().GetResult();
+            var missing = receiver.ChangeAsync("folder", Path.Combine(folder, "absent")).GetAwaiter().GetResult();
+            var confirmed = receiver.ChangeAsync("folder", receive).GetAwaiter().GetResult();
+            if (!refused.GetProperty("refused").TryGetProperty("name", out _) ||
+                !AppController.AcceptedSetting(renamed, "name", "-Local check") ||
+                !missing.GetProperty("refused").TryGetProperty("folder", out _) ||
+                !AppController.AcceptedSetting(confirmed, "folder", receive))
+                throw new IOException("Receiver settings and acknowledgements diverged");
+            results.Add("Receiver acknowledges individual valid changes and explicitly refuses invalid names and missing folders");
             var info = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "python", "python.exe"))
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             foreach (var argument in new[] { "-B", "-c", "import sender,sys; result=sender.deliver('::1',int(sys.argv[1]),0,sender.client_context(sys.argv[2]),'Local check',sender.outgoing([sys.argv[3]])); print(result); sys.exit(0 if result==sender.SENT else 1)", ready.GetProperty("port").GetInt32().ToString(), Path.Combine(data, "keys"), source }) info.ArgumentList.Add(argument);
@@ -291,6 +341,10 @@ internal static class AppChecks
             if (!sender.WaitForExit(10000)) throw new TimeoutException("测试发送进程未退出");
             if (sender.ExitCode != 0) throw new IOException(stderr.GetAwaiter().GetResult());
             var stored = model.Files.Single();
+            if (FileIdentity.VerifiedPath(stored) != stored.FullPath) throw new IOException("Receipt identity mismatch");
+            results.Add("A completed, marked loopback file can immediately be verified from its history row");
+            if (model.HasError || model.StatusDetail != L.T("文件已收到，可以继续发送。"))
+                throw new Exception("文件已保存，但仍显示旧的文件操作错误或接收进度");
             if (SHA256.HashData(File.ReadAllBytes(source)).SequenceEqual(SHA256.HashData(File.ReadAllBytes(stored.FullPath))) == false) throw new Exception("实际传输后的文件摘要不一致");
             results.Add("packaged Python engine -> HTTPS/CPIO -> automatic acceptance -> controller history -> identical SHA256");
             Store.Write(Path.Combine(folder, "loopback.json"), new { passed = true, radioStarted = false, bytes = stored.Bytes, sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(stored.FullPath))).ToLowerInvariant() });

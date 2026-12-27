@@ -23,13 +23,32 @@ function Reset-Fixture {
     $script:processes = @(); $script:adapters = @(); $script:listeners = @()
     $script:deleted = @(); $script:reads = 0; $script:changeOnRead = 0
     $script:queryFails = $false; $script:removeFails = $false; $script:removeNoOp = $false
+    $script:created = @(); $script:onCreate = {}; $script:duplicateRead = $false
 }
 function Get-NetFirewallRule {
-    [CmdletBinding()]param($PolicyStore)
+    [CmdletBinding()]param($PolicyStore, $Name)
+    if($PolicyStore -ne 'PersistentStore'){throw 'unexpected policy store'}
     if($script:queryFails){throw 'fixture query failure'}
     $script:reads++
     if($script:changeOnRead -eq $script:reads){$script:store[0].Program='C:\Other\python.exe'}
-    $script:store
+    if ($Name) {
+        $script:store | Where-Object { $_.Name -eq $Name }
+        if ($script:duplicateRead) { $script:store | Where-Object { $_.Name -eq $Name } }
+    } else { $script:store }
+}
+function New-NetFirewallRule {
+    [CmdletBinding()]param($Name,$DisplayName,$Direction,$Action,$PolicyStore,$Enabled,$Profile,
+        $InterfaceAlias,$Program,$RemoteAddress,$Protocol,$LocalPort,$EdgeTraversalPolicy)
+    if($PolicyStore -ne 'PersistentStore'){throw 'unexpected policy store'}
+    if(@($script:store | Where-Object {$_.Name -eq $Name}).Count){throw 'rule name collision'}
+    $rule = New-Rule $Name
+    foreach ($field in @('DisplayName','Direction','Action','Enabled','Profile','InterfaceAlias','Program',
+                          'RemoteAddress','Protocol','LocalPort','EdgeTraversalPolicy')) {
+        $rule.$field = $PSBoundParameters[$field]
+    }
+    & $script:onCreate $rule
+    $script:created += $Name
+    $script:store += $rule
 }
 function Get-NetFirewallApplicationFilter { [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject) process { [pscustomobject]@{Program=$InputObject.Program} } }
 function Get-NetFirewallInterfaceFilter { [CmdletBinding()]param([Parameter(ValueFromPipeline)]$InputObject) process { [pscustomobject]@{InterfaceAlias=$InputObject.InterfaceAlias} } }
@@ -96,6 +115,13 @@ foreach($process in @('winawdl_mt7925','winawdl_radio','awdld')) {
 Run-Case 'Live awdl0 blocks recovery' {$script:adapters=@([pscustomobject]@{Name='awdl0';InterfaceGuid='other';NetLuid=123})} 0 $true
 Run-Case 'Renamed AWDL adapter blocks recovery' {$script:adapters=@([pscustomobject]@{Name='renamed';InterfaceGuid='{2BE941EA-A750-450A-BA41-FDD8DF0870B6}';NetLuid=123})} 0 $true
 Run-Case 'LUID belongs to another live adapter' {$script:adapters=@([pscustomobject]@{Name='Ethernet';InterfaceGuid='other';NetLuid=14918723588587520})} 0 $true
+Run-Case 'First single alternate is reclaimed' {$script:store[0].LocalPort=@('18771')} 2
+Run-Case 'Second single alternate is reclaimed' {$script:store[0].LocalPort=@('28771')} 2
+Run-Case 'Multiple ports never match the program rule' {$script:store[0].LocalPort=@('8771','18771')} 0 $true
+Run-Case 'Unexpected TCP port is preserved' {$script:store[0].LocalPort=@('37000')} 0 $true
+Run-Case 'mDNS may not use an alternate TCP port' {$script:store[1].LocalPort=@('18771')} 0 $true
+Run-Case 'Busy alternate stays protected' {$script:store[0].LocalPort=@('18771'); $script:listeners=@([pscustomobject]@{LocalPort=18771})} 0 $true
+Run-Case 'Other ports do not block cleanup' {$script:store[0].LocalPort=@('18771'); $script:listeners=@([pscustomobject]@{LocalPort=8771})} 2
 Run-Case 'Receiver still listening' {$script:listeners=@([pscustomobject]@{LocalPort=8771})} 0 $true
 foreach($field in @('Program','DisplayName','Direction','Action','Enabled','Profile','EdgeTraversalPolicy','PolicyStoreSourceType','Protocol','LocalPort','RemotePort','LocalAddress','RemoteAddress','InterfaceAlias')) {
     Run-Case "Conflicting second rule $field is preserved atomically" {$script:store[1].$field='unexpected'} 0 $true
@@ -107,4 +133,62 @@ Run-Case 'Rule changed between discovery and removal' {$script:changeOnRead=2} 0
 Run-Case 'Firewall query failure is not absence' {$script:queryFails=$true} 0 $true
 Run-Case 'Removal failure cannot report success' {$script:removeFails=$true} 0 $true
 Run-Case 'Removal silently did nothing' {$script:removeNoOp=$true} 0 $true
+
+function Run-Configure([string]$name, [scriptblock]$setup, [int]$port = 8771, [int]$writes = 2,
+                       [bool]$reject = $false, [int]$permits = 2) {
+    Reset-Fixture
+    $script:store = @($script:store[2])
+    $script:adapters = @([pscustomobject]@{Name='awdl0'; InterfaceGuid='2be941ea-a750-450a-ba41-fdd8df0870b6'; NetLuid=123})
+    & $setup
+    $inputBefore = [Console]::In
+    $outputBefore = [Console]::Out
+    $ack = [IO.StringReader]::new(("continue" + [Environment]::NewLine) * $permits)
+    $prompts = [IO.StringWriter]::new()
+    $errorText = $null
+    $result = $null
+    try {
+        [Console]::SetIn($ack)
+        [Console]::SetOut($prompts)
+        try { $result = & $recoveryScript -ReceiverPort $port | ConvertFrom-Json } catch { $errorText = $_.Exception.Message }
+    } finally {
+        [Console]::SetIn($inputBefore)
+        [Console]::SetOut($outputBefore)
+        $ack.Dispose()
+        $prompts.Dispose()
+    }
+    Require ($script:created.Count -eq $writes) "$name writes $($script:created.Count) expected $writes ($errorText)"
+    Require ($script:deleted.Count -eq 0) "$name configure may not delete"
+    Require (@($script:store | Where-Object {$_.Name -eq 'Other-App'}).Count -eq 1) "$name must preserve other apps"
+    if ($reject) {
+        Require ($null -ne $errorText -and $null -eq $result) "$name must not acknowledge startup"
+    } else {
+        Require ($null -eq $errorText -and $result.configured -eq $port) "$name wrong reply ($errorText)"
+        Require ((($prompts.ToString().Trim() -split '\s+') -join ',') -ceq 'TCP,UDP') "$name missing ordered permission gates"
+        Require (($script:created -join ',') -ceq 'XiatiaoAirDrop-TCP,XiatiaoAirDrop-mDNS') "$name wrong rules"
+        Require ($script:store[1].LocalPort -eq $port -and $script:store[2].LocalPort -eq 5353) "$name incorrect ports"
+    }
+    if (-not $reject -or $permits -eq 1) {
+        $script:adapters = @()
+        $cleanup = & $recoveryScript | ConvertFrom-Json
+        Require ($cleanup.removed -eq $writes) "$name rollback must reclaim all authorized writes"
+    }
+    $script:checks++
+    Write-Output "PASS: $name"
+}
+foreach ($port in @(8771,18771,28771)) { Run-Configure "Configure and recover port $port" {} $port }
+Run-Configure 'Reject unsupported port' {} 8772 0 $true
+Run-Configure 'Require exactly one active interface' {$script:adapters=@()} 8771 0 $true
+Run-Configure 'Duplicate active interface' {$script:adapters+=$script:adapters[0]} 8771 0 $true
+Run-Configure 'Renamed active interface lacks awdl0' {$script:adapters[0].Name='other'} 8771 0 $true
+Run-Configure 'Conflicting TCP name' {$script:store+=New-Rule} 8771 0 $true
+Run-Configure 'Conflicting mDNS name before either write' {$script:store+=New-Rule 'XiatiaoAirDrop-mDNS'} 8771 0 $true
+Run-Configure 'Store query failure before write' {$script:queryFails=$true} 8771 0 $true
+Run-Configure 'Revoke before first write' {} 8771 0 $true 0
+Run-Configure 'Revoke after first write then roll back' {} 8771 1 $true 1
+Run-Configure 'Ambiguous rule readback' {$script:duplicateRead=$true} 8771 1 $true
+Run-Configure 'Wrong allowed port on active rule' {$script:onCreate={param($r) $r.LocalPort = 18771}} 8771 1 $true
+Run-Configure 'Stale LUID cannot verify active rule' {$script:onCreate={param($r) $r.InterfaceAlias='14918723588587520'}} 8771 1 $true
+Run-Configure 'Incorrect adapter binding on active rule' {$script:onCreate={param($r) $r.InterfaceAlias='Ethernet'}} 8771 1 $true
+Run-Configure 'mDNS creation failure' {$script:onCreate={param($r) if ($r.Protocol -eq 'UDP'){throw 'creation failed'}}} 8771 1 $true
+Run-Configure 'mDNS scope differs on readback' {$script:onCreate={param($r) if ($r.Protocol -eq 'UDP'){$r.RemoteAddress='Any'}}} 8771 2 $true
 Write-Output "PASS: $script:checks cases; real system changes: 0"

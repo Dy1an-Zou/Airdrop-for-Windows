@@ -8,25 +8,28 @@
 
 **Send and receive files with AirDrop on Windows.**
 
-By **Dy1an-Zou** · **0.2.10 experimental preview**
+By **Dy1an-Zou** · [**0.2.14 source update**](docs/releases/v0.2.14.md#english) · [0.2.10 experimental download](#download)
 
 [Features](#features) · [Download](#download) · [How to use](#how-to-use) · [Hardware requirements](#hardware-requirements) · [Development and builds](#development-and-builds) · [Credits and licenses](#credits-and-licenses)
 
 </div>
 
 > [!IMPORTANT]
-> **Version 0.2.10 requires a dedicated MT7925 adapter with the matching experimental driver already installed.**
+> **Requires a dedicated MT7925 adapter with the matching experimental driver already installed.**
 > AirDrop is on by default for new profiles. Existing profiles keep their saved setting. While AirDrop is on, the app automatically saves files and web links from nearby devices without asking for confirmation. Closing the window leaves the receiver running in the tray. Turn off AirDrop when you’re done.
 >
-> [Download for MT7925 x64](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.10/Airdrop-for-Windows-0.2.10-MT7925-x64.zip) · [Install or uninstall](docs/INSTALL.md#english) · [Release notes](docs/releases/v0.2.10.md) · [Earlier RTL8852CE preview](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5)
+> [Download 0.2.10 for MT7925 x64](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.10/Airdrop-for-Windows-0.2.10-MT7925-x64.zip) · [Install or uninstall](docs/INSTALL.md#english) · [0.2.10 release notes](docs/releases/v0.2.10.md#english) · [Earlier RTL8852CE preview](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.5)
 
-Move photos from your iPhone to your PC or send files back to your iPhone. This release tunes MT7925 transfers and unpacks files as they arrive to reduce disk I/O. This version fixes a startup issue caused by stale firewall rules after a Windows restart. If the radio helper disconnects after the receiver is ready, the app tries to reconnect once.
+Move photos from your iPhone to your PC or send files back to your iPhone.
+
+**The 0.2.14 source update** adds Live Photo previews and automatic channel selection on MT7925. Starting in the tray skips thumbnail decoding. Long lists load only visible cards and adjacent rows. The 0.2.10 download above predates these changes. [Read the changelog and benchmarks](docs/releases/v0.2.14.md#english)
 
 ## Features
 
 | Feature | What it does |
 | --- | --- |
 | Receive files | Choose your PC in the iPhone share sheet. A chime signals an incoming transfer. The main window shows the newest files when it finishes. The app saves web links as shortcuts without opening them. |
+| Live Photos (0.2.14 source) | Click **Live** or press and hold the thumbnail to preview. Drag to copy both the image and MOV, or hold Alt while dragging for the image alone. |
 | Send files | Select files and a nearby device. Once the recipient accepts, you can follow the transfer or cancel it. |
 | File drag and drop | Drop files from Explorer to queue them, or drag received files into other apps. A successful transfer clears its batch from the queue. Failed or cancelled transfers keep their files for retry. |
 | Device name and save location | Set the name nearby devices see and the folder where received files are saved. |
@@ -79,7 +82,7 @@ If the device does not appear, keep its AirDrop screen open and search again. Cl
 
 ## What has been verified
 
-We checked the file manifests and SHA-256 hashes for the 0.2.10 application and source files. We did not perform a fresh installation on a new PC, an actual uninstall or a phone transfer for this release.
+On one MT7925 PC, we verified automatic channel switching, Live Photo pairing and MOV decoding with 0.2.14. Idle private memory fell from 146.6 MiB on 0.2.13 to 71.7 MiB. See the [benchmark details](docs/releases/v0.2.14.md#english). We did not measure end-to-end wireless speed with a phone or test installation and removal on a fresh PC.
 
 Dropping folders, Contacts Only, verification-code pairing and 30-day temporary contacts remain unsupported. See the [0.2.10 release notes](docs/releases/v0.2.10.md) and [earlier RTL validation record](docs/RTL8852CE-VALIDATION.md).
 
@@ -89,7 +92,7 @@ Dropping folders, Contacts Only, verification-code pairing and 30-day temporary 
 - **One dedicated MediaTek MT7925 PCIe adapter** matching `PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00`.
 - The matching experimental driver and test-signing environment already configured. The dedicated adapter cannot also provide regular Wi-Fi internet access while using this driver. See [hardware requirements](docs/HARDWARE.md) (Chinese).
 
-The default is 2.4 GHz channel 6. Only PCs configured locally for indoor use in mainland China with a specific Mac can try 5 GHz channel 149. The app checks that Mac’s available time slots at startup and keeps the same channel throughout a transfer.
+The default is 2.4 GHz channel 6. On PCs configured for indoor use in mainland China, 0.2.14 chooses between channel 6 and 5 GHz channel 149 using the time slots available to nearby devices. It switches only while idle. The 0.2.10 download checks a specific Mac at startup.
 
 ## Development and builds
 

@@ -16,6 +16,7 @@ Bytes wire_reply(int32_t result=0){Bytes p(96);put32(p,0,96);put32(p,4,1);put32(
 Bytes record(){auto f=packet();Bytes p(8);p[0]=2;put32(p,4,uint32_t(f.size()));p.insert(p.end(),f.begin(),f.end());return p;}
 struct Fake {
   uint32_t channel=6;int pending=0,full=0,tx_count=0,polls=0;bool fault=false,wrong_channel=false,forever=false,needs_poll=false,echo=false,bad_air=false;
+  int channel_calls=0,channel_error=0;bool bad_center=false,bad_width=false;
   std::deque<Bytes> receive;
   Bytes own;int address_pending=0,address_calls=0;bool reject_address=false;
   std::vector<uint32_t> tx_channels;
@@ -31,7 +32,9 @@ struct Fake {
       }
     }
     if(op==Channel) {
-      if(forever || pending>0) {put32(p,8,uint32_t(-3));if(!needs_poll)--pending;}
+      ++channel_calls;
+      if(channel_error)put32(p,8,uint32_t(channel_error));
+      else if(forever || pending>0) {put32(p,8,uint32_t(-3));if(!needs_poll)--pending;}
       else if(!wrong_channel)channel=le32(input,4);
     }
     if(op==Tx) {
@@ -44,7 +47,8 @@ struct Fake {
       if(receive.empty())put32(p,8,uint32_t(bad_air?-1:-3));
       else {auto r=std::move(receive.front());receive.pop_front();put32(p,92,uint32_t(r.size()));p.insert(p.end(),r.begin(),r.end());}
     }
-    put32(p,44,channel);put32(p,48,channel);
+    put32(p,44,channel);put32(p,48,bad_center?0:channel);
+    if(bad_width)put32(p,52,40);
     if(fault){put32(p,20,0);put32(p,12,uint32_t(-1));}
     return decode(p,op);
   }
@@ -71,14 +75,33 @@ void codec_tests(){
   for(auto offset:{24u,32u,36u}) {auto b=reply;put32(b,offset,0);rejects([&]{decode(b,Status);},"ready requires startup state");}
   auto r=record();put32(reply,92,uint32_t(r.size()));reply.insert(reply.end(),r.begin(),r.end());
   check(decode(reply,Poll).record==r,"RX record exact bytes");
+  ReplyBuffer held;
+  auto destination=held.output(Poll);
+  check(destination.size()==PollBytes && held.output(Status).size()==ReplyBytes &&
+        destination.data()==held.output(Status).data(),"one reusable reply buffer with exact operation limits");
+  std::copy(reply.begin(),reply.end(),destination.begin());
+  auto received=held.received(Poll,reply.size());
+  rejects([&]{held.received(Poll,reply.size()-1);},"previous packet cannot fill a truncated RX record");
+  auto idle=wire_reply(-3);
+  std::copy(idle.begin(),idle.end(),destination.begin());
+  auto empty=held.received(Poll,idle.size());
+  check(empty.result==-3 && empty.record.empty(),"empty POLL never replays previous payload");
+  rejects([&]{held.received(Poll,ReplyBytes-1);},"previous header cannot complete a short reply");
+  rejects([&]{held.received(Poll,0);},"zero length is not a cached reply");
+  rejects([&]{held.received(Status,ReplyBytes+1);},"driver byte overrun never clamped to status capacity");
+  rejects([&]{held.received(Poll,PollBytes+1);},"driver byte overrun past receive buffer");
+  std::fill(destination.begin(),destination.end(),uint8_t(0xff));
+  check(received.record==r,"decoded payload owns its bytes across subsequent device calls");
   rejects([&]{decode(reply,Status);},"RX bytes forbidden in status reply");
   auto b=reply;put32(b,92,1);rejects([&]{decode(b,Poll);},"record length checked");
   b=reply;put32(b,8,uint32_t(-3));rejects([&]{decode(b,Poll);},"pending cannot contain delivered frame");
   b=reply;b[98]=1;rejects([&]{decode(b,Poll);},"RX reserved checked");
   b=reply;b[106]=255;rejects([&]{decode(b,Poll);},"RX radiotap boundary checked");
   Bytes bundle(18);put32(bundle,0,0x3546574d);put32(bundle,4,1);put32(bundle,8,1);put32(bundle,12,1);
+  bundle[16]=0x37;bundle[17]=0xa3;
   Config c{{'C','N'},0,6,6,20,0,10};auto start=start_request(bundle,c);
   check(start.size()==58 && le32(start,32)==10 && le32(start,36)==0,"START config ABI");
+  check(start.size()==58 && std::equal(bundle.begin(),bundle.end(),start.begin()+40),"START preserves both firmware sections");
   c.power=127;rejects([&]{start_request(bundle,c);},"finite power cap");c.power=10;
   c.country={'c','n'};rejects([&]{start_request(bundle,c);},"country canonical form");
   check(address_request(address)==Bytes({1,0,0,0,2,3,4,5,6,7,0,0}),"ADDRESS exact ABI bytes");
@@ -120,8 +143,105 @@ void bridge_tests(){
   rejects([&]{Bridge<Fake>::length({RADIO_LINK_HELLO,0,8});},"client cannot send server message");
   rejects([&]{Bridge<Fake>::length({RADIO_LINK_TX,0,16385});},"payload budget enforced");
 }
+void auto_channel_tests(){
+  const Config valid{{'C','N'},1,6,6,20,0,44};
+  validate_auto_channel(valid,false);
+  rejects([&]{validate_auto_channel(valid,true);},"auto and fixed are mutually exclusive");
+  for(int field=0;field<7;++field) {
+    auto c=valid;
+    if(field==0)c.country[0]='A';
+    if(field==1)c.country[1]='A';
+    if(field==2)c.environment=0;
+    if(field==3)c.primary=149;
+    if(field==4)c.center=149;
+    if(field==5)c.width=40;
+    if(field==6)c.power=45;
+    rejects([&]{validate_auto_channel(c,false);},"automatic radio setup is restricted to the indoor profile");
+  }
+  const radio_link_header tune{RADIO_LINK_TUNE,0,8};
+  const Bytes up{1,0,0,0,149,6,20,0};
+  Fake d;
+  Bridge fixed(d,6,[]{return false;},std::chrono::milliseconds(200),true);
+  Bridge manual(d,6,[]{return false;});
+  rejects([&]{fixed.command(tune,up);},"fixed radio cannot accept automatic requests");
+  rejects([&]{manual.command(tune,up);},"automatic requests require opt-in");
+  Bridge b(d,6,[]{return false;},std::chrono::milliseconds(200),false,nullptr,true);
+  rejects([&]{command(b,RADIO_LINK_SET_CHANNEL,{149});},"automatic radio rejects unacknowledged changes");
+  command(b,RADIO_LINK_SET_CHANNEL,{6});
+  rejects([&]{command(b,RADIO_LINK_TUNE_ACK,up);},"cannot send an acknowledgement to the server");
+  rejects([&]{command(b,RADIO_LINK_TUNE,Bytes(7));},"truncated automatic request");
+  rejects([&]{command(b,RADIO_LINK_TUNE,Bytes(9));},"oversized automatic request");
+  {
+    // Keep the invalid envelope independent of subsequent sequence checks.
+    Fake envelope;
+    Bridge isolated(envelope,6,[]{return false;},std::chrono::milliseconds(200),false,nullptr,true);
+    rejects([&]{isolated.command({RADIO_LINK_TUNE,1,8},up);},"tune header reserved field");
+    check(envelope.channel_calls==0,"invalid envelope cannot reach the driver");
+  }
+  for(auto offset:{0u,4u,5u,6u,7u}) {
+    auto bad=up;bad[offset]^=1;
+    rejects([&]{b.command(tune,bad);},"unexpected tune field rejected");
+  }
+  auto skipped=up;skipped[0]=2;
+  rejects([&]{b.command(tune,skipped);},"out-of-order request rejected");
+  check(d.channel_calls==0 && d.channel==6,"invalid requests never change the driver");
+  auto ack=b.command(tune,up);
+  check(ack.sequence==1 && ack.requested==149 && !ack.status && ack.current==149 && ack.width_mhz==20,
+        "successful tune is acknowledged with the confirmed channel");
+  rejects([&]{b.command(tune,Bytes{1,0,0,0,6,149,20,0});},"old request cannot be replayed on the new channel");
+  rejects([&]{command(b,RADIO_LINK_SET_CHANNEL,{6});},"legacy return cannot bypass automatic acknowledgement");
+  d.channel_error=-1;
+  ack=b.command(tune,Bytes{2,0,0,0,6,149,20,0});
+  check(ack.sequence==2 && ack.status==1 && ack.current==149 && ack.requested==6,"confirmed rejection keeps the driver channel");
+  for(int field=0;field<6;++field){
+    Fake faulty;
+    if(field==0)faulty.wrong_channel=true;
+    if(field==1)faulty.bad_center=true;
+    if(field==2)faulty.bad_width=true;
+    if(field==3)faulty.channel_error=-4;
+    if(field==4)faulty.fault=true;
+    if(field==5){faulty.channel_error=-3;faulty.channel=149;}
+    Bridge broken(faulty,6,[]{return false;},std::chrono::milliseconds(200),false,nullptr,true);
+    rejects([&]{broken.command(tune,up);},"unconfirmed hardware state must not generate an acknowledgement");
+  }
+}
 HANDLE connect(const std::string& name){for(int i=0;i<200;++i){auto h=CreateFileA(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);if(h!=INVALID_HANDLE_VALUE)return h;Sleep(5);}return INVALID_HANDLE_VALUE;}
 bool read_all(HANDLE h,void* bytes,DWORD n){auto p=static_cast<uint8_t*>(bytes);while(n){DWORD got=0;if(!ReadFile(h,p,n,&got,nullptr)||!got)return false;p+=got;n-=got;}return true;}
+void tune_pipe_tests(){
+  std::atomic<bool> stopped=false;
+  const auto name=std::string("\\\\.\\pipe\\mt7925-tune-test-")+std::to_string(GetCurrentProcessId());
+  PipeServer pipe(name,[&]{return stopped.load();});
+  if(!pipe.valid())throw std::runtime_error("cannot create private tune test pipe");
+  Fake device;device.pending=1;
+  Bridge session(device,6,[&]{return stopped.load();},std::chrono::milliseconds(200),false,nullptr,true);
+  std::exception_ptr error;
+  std::thread server([&]{try{serve(pipe,session,6,stopped);}catch(...){error=std::current_exception();}});
+  auto client=connect(name);
+  check(client!=INVALID_HANDLE_VALUE,"isolated tune client connected");
+  if(client!=INVALID_HANDLE_VALUE){
+    radio_link_header h{};radio_link_hello hello{};
+    check(read_all(client,&h,sizeof(h)) && h.type==RADIO_LINK_HELLO && h.length==8 &&
+          read_all(client,&hello,sizeof(hello)) && hello.channel==6,"automatic session starts on six");
+    for(uint8_t seq=1;seq<=3;++seq) {
+      const auto to=uint8_t(seq==3?6:149),from=uint8_t(seq==3?149:6);
+      const Bytes packet{RADIO_LINK_TUNE,0,0,0,8,0,0,0,seq,0,0,0,to,from,20,0};
+      DWORD wrote=0;
+      check(WriteFile(client,packet.data(),DWORD(packet.size()),&wrote,nullptr) && wrote==packet.size(),"send automatic tune");
+      const auto until=GetTickCount64()+2000;
+      DWORD available=0;
+      while(PeekNamedPipe(client,nullptr,0,nullptr,&available,nullptr) && available<16 && GetTickCount64()<until)Sleep(1);
+      radio_link_tune ack{};
+      check(available>=16 && read_all(client,&h,sizeof(h)) && h.type==RADIO_LINK_TUNE_ACK && !h.reserved &&
+            h.length==sizeof(ack) && read_all(client,&ack,sizeof(ack)) && ack.sequence==seq &&
+            ack.requested==to && ack.width_mhz==20 && ack.status==uint8_t(seq==1) &&
+            ack.current==(seq==1?from:to),"real pipe echoes busy, successful hop and successful return");
+      if(available<16)break;
+    }
+    CloseHandle(client);
+  } else stopped=true;
+  server.join();
+  check(!error && stopped && device.channel_calls==3 && device.channel==6,"one driver request per tune with no hidden retry");
+}
 void pipe_tests(){
   std::atomic<bool> stopped=false;
   const auto name=std::string("\\\\.\\pipe\\mt7925-bridge-test-")+std::to_string(GetCurrentProcessId());
@@ -444,6 +564,7 @@ int main(){
   std::setvbuf(stdout,nullptr,_IONBF,0);
   try {
     std::puts("codec");codec_tests();std::puts("bridge");bridge_tests();
+    std::puts("automatic channels");auto_channel_tests();tune_pipe_tests();
     std::puts("hash");hash_tests();std::puts("pipe");pipe_tests();std::puts("stop");stop_tests();
     std::puts("capture");capture_tests();
     std::puts("receive backlog");receive_backlog_tests();

@@ -32,6 +32,19 @@ struct pcap {
 static struct pcap wlan;
 /* NULL when the adapter could not be created; data frames are then dropped. */
 static struct host_if *host;
+static ULONGLONG tcp_until;
+
+// Also guard the gap between the offer and upload. Only IPv6 TCP extends
+// this interval; continuous multicast discovery must not pin the channel.
+static void note_traffic(const uint8_t *packet, int length) {
+    if (length >= 40 && packet[6] == 6) tcp_until = GetTickCount64() + 32000;
+}
+
+int winawdl_recent_tcp(void) { return GetTickCount64() < tcp_until; }
+
+int winawdl_safe_to_tune(void) {
+    return !winawdl_recent_tcp() && !host_if_tcp_busy(host) && !radio_client_has_frame(wlan.radio);
+}
 
 struct radio_client *winawdl_radio(void) {
 	return wlan.radio;
@@ -189,6 +202,7 @@ int host_send(const struct io_state *state, const uint8_t *buf, int len) {
 	const uint8_t *packet = host_frame_ip6(buf, len, &packet_len);
 	if (!host || !packet)
 		return 0;
+	note_traffic(packet, packet_len);
 	if (joining.wait_us) {
 		int continued = merge.length != 0;
 		if (!tcp_merge_offer(&merge, packet, packet_len)) {
@@ -219,6 +233,7 @@ int host_recv(const struct io_state *state, uint8_t *buf, int *len) {
 		int packet_len = host_if_read(host, packet);
 		if (packet_len == 0)
 			return -EWOULDBLOCK;
+		note_traffic(packet, packet_len);
 		int frame_len = host_frame_from_ip6(
 			packet, packet_len, state->if_ether_addr.ether_addr_octet, buf, *len);
 		if (frame_len > 0) {

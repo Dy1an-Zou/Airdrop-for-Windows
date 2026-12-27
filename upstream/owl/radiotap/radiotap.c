@@ -13,6 +13,7 @@
  */
 #include "radiotap_iter.h"
 #include "platform.h"
+#include <stdint.h>
 
 /* function prototypes and related defs are in radiotap_iter.h */
 
@@ -101,17 +102,19 @@ int ieee80211_radiotap_iterator_init(
 		return -EINVAL;
 
 	/* sanity check for allowed length and radiotap length field */
-	if (max_length < get_unaligned_le16(&radiotap_header->it_len))
+	/* Read packed fields by value so no naturally aligned pointer to
+	 * a possibly unaligned field escapes the header. */
+	const uint16_t length = le16_to_cpu(radiotap_header->it_len);
+	if (length < sizeof(*radiotap_header) || max_length < length)
 		return -EINVAL;
 
 	iterator->_rtheader = radiotap_header;
-	iterator->_max_length = get_unaligned_le16(&radiotap_header->it_len);
+	iterator->_max_length = length;
 	iterator->_arg_index = 0;
-	iterator->_bitmap_shifter = get_unaligned_le32(&radiotap_header->it_present);
+	iterator->_bitmap_shifter = le32_to_cpu(radiotap_header->it_present);
 	iterator->_arg = (uint8_t *)radiotap_header + sizeof(*radiotap_header);
 	iterator->_reset_on_ext = 0;
-	iterator->_next_bitmap = &radiotap_header->it_present;
-	iterator->_next_bitmap++;
+	iterator->_next_bitmap = iterator->_arg;
 	iterator->_vns = vns;
 	iterator->current_namespace = &radiotap_ns;
 	iterator->is_radiotap_ns = 1;
@@ -122,13 +125,13 @@ int ieee80211_radiotap_iterator_init(
 
 	/* find payload start allowing for extended bitmap(s) */
 
-	if (iterator->_bitmap_shifter & (1<<IEEE80211_RADIOTAP_EXT)) {
-		if ((unsigned long)iterator->_arg -
-		    (unsigned long)iterator->_rtheader + sizeof(uint32_t) >
+	if (iterator->_bitmap_shifter & (1U << IEEE80211_RADIOTAP_EXT)) {
+		if ((uintptr_t)iterator->_arg -
+		    (uintptr_t)iterator->_rtheader + sizeof(uint32_t) >
 		    (unsigned long)iterator->_max_length)
 			return -EINVAL;
 		while (get_unaligned_le32(iterator->_arg) &
-					(1 << IEEE80211_RADIOTAP_EXT)) {
+					(1U << IEEE80211_RADIOTAP_EXT)) {
 			iterator->_arg += sizeof(uint32_t);
 
 			/*
@@ -137,8 +140,8 @@ int ieee80211_radiotap_iterator_init(
 			 * stated radiotap header length
 			 */
 
-			if ((unsigned long)iterator->_arg -
-			    (unsigned long)iterator->_rtheader +
+			if ((uintptr_t)iterator->_arg -
+			    (uintptr_t)iterator->_rtheader +
 			    sizeof(uint32_t) >
 			    (unsigned long)iterator->_max_length)
 				return -EINVAL;
@@ -292,8 +295,8 @@ int ieee80211_radiotap_iterator_next(
 		 * multibyte elements from the radiotap area.
 		 */
 
-		pad = ((unsigned long)iterator->_arg -
-		       (unsigned long)iterator->_rtheader) & (align - 1);
+		pad = ((uintptr_t)iterator->_arg -
+		       (uintptr_t)iterator->_rtheader) & (align - 1);
 
 		if (pad)
 			iterator->_arg += align - pad;
@@ -301,8 +304,8 @@ int ieee80211_radiotap_iterator_next(
 		if (iterator->_arg_index % 32 == IEEE80211_RADIOTAP_VENDOR_NAMESPACE) {
 			int vnslen;
 
-			if ((unsigned long)iterator->_arg + size -
-			    (unsigned long)iterator->_rtheader >
+			if ((uintptr_t)iterator->_arg + size -
+			    (uintptr_t)iterator->_rtheader >
 			    (unsigned long)iterator->_max_length)
 				return -EINVAL;
 
@@ -337,8 +340,8 @@ int ieee80211_radiotap_iterator_next(
 		 * max_length on the last arg, never exceeding it.
 		 */
 
-		if ((unsigned long)iterator->_arg -
-		    (unsigned long)iterator->_rtheader >
+		if ((uintptr_t)iterator->_arg -
+		    (uintptr_t)iterator->_rtheader >
 		    (unsigned long)iterator->_max_length)
 			return -EINVAL;
 
@@ -371,7 +374,7 @@ int ieee80211_radiotap_iterator_next(
 			 */
 			iterator->_bitmap_shifter =
 				get_unaligned_le32(iterator->_next_bitmap);
-			iterator->_next_bitmap++;
+			iterator->_next_bitmap += sizeof(uint32_t);
 			if (iterator->_reset_on_ext)
 				iterator->_arg_index = 0;
 			else

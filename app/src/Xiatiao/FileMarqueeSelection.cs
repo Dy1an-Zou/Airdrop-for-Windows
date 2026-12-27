@@ -35,6 +35,7 @@ public static class FileMarqueeSelection
         private Point _origin, _pressed;
         private ModifierKeys _modifiers;
         private ScrollViewer? _viewer;
+        private ShelfPanel? _shelf;
         private SelectionAdorner? _adorner;
         private AdornerLayer? _layer;
         internal bool Pending { get; private set; }
@@ -68,6 +69,7 @@ public static class FileMarqueeSelection
         internal void Begin(Point point, ModifierKeys modifiers)
         {
             _viewer = FindChild<ScrollViewer>(_list);
+            _shelf = FindChild<ShelfPanel>(_list);
             _before = _list.SelectedItems.Cast<object>().ToHashSet();
             _modifiers = modifiers;
             _pressed = point;
@@ -97,26 +99,28 @@ public static class FileMarqueeSelection
             var end = new Point(Math.Clamp(point.X, viewport.Left, viewport.Right),
                 Math.Clamp(point.Y, viewport.Top, viewport.Bottom) + Offset);
             Rectangle = new Rect(_origin, end);
-            var wanted = new HashSet<object>();
-            foreach (var item in _list.Items)
+            var append = (_modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0;
+            var wanted = append ? new HashSet<object>(_before) : new HashSet<object>();
+            foreach (var item in _shelf?.Intersecting(_list, Rectangle) ?? VisibleHits())
             {
-                var hit = false;
-                if (_list.ItemContainerGenerator.ContainerFromItem(item) is ListBoxItem tile)
-                {
-                    var bounds = tile.TransformToAncestor(_list).TransformBounds(new Rect(tile.RenderSize));
-                    bounds.Offset(0, Offset);
-                    var overlap = Rect.Intersect(Rectangle, bounds);
-                    hit = !overlap.IsEmpty && overlap.Width > 0 && overlap.Height > 0;
-                }
-                var selected = (_modifiers & ModifierKeys.Control) != 0 ? _before.Contains(item) ^ hit :
-                    (_modifiers & ModifierKeys.Shift) != 0 ? _before.Contains(item) || hit : hit;
-                if (selected) wanted.Add(item);
+                if ((_modifiers & ModifierKeys.Control) == 0 || !wanted.Remove(item)) wanted.Add(item);
             }
             SetSelection(wanted);
             if (_adorner is not null)
             {
                 var visible = Rectangle; visible.Offset(0, -Offset);
                 _adorner.Rectangle = visible; _adorner.Viewport = viewport; _adorner.InvalidateVisual();
+            }
+        }
+        private IEnumerable<object> VisibleHits()
+        {
+            for (int i = 0; i < _list.Items.Count; i++)
+            {
+                if (_list.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem tile) continue;
+                var bounds = tile.TransformToAncestor(_list).TransformBounds(new Rect(tile.RenderSize));
+                bounds.Offset(0, Offset);
+                var overlap = Rect.Intersect(Rectangle, bounds);
+                if (overlap.Width > 0 && overlap.Height > 0) yield return _list.Items[i];
             }
         }
         private void Up(object sender, MouseButtonEventArgs e)
@@ -141,6 +145,7 @@ public static class FileMarqueeSelection
         }
         private void SetSelection(HashSet<object> wanted)
         {
+            if (_list is ReceivedListBox received) { received.SelectBatch(wanted); return; }
             foreach (var item in _list.SelectedItems.Cast<object>().ToArray())
                 if (!wanted.Contains(item)) _list.SelectedItems.Remove(item);
             foreach (var item in _list.Items)

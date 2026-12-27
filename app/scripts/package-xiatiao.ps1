@@ -56,8 +56,8 @@ foreach ($name in @('XiatiaoAirDrop.exe', 'XiatiaoAirDrop.dll', 'XiatiaoAirDrop.
 }
 if (-not (Test-Path -LiteralPath (Join-Path $python 'python.exe') -PathType Leaf)) { throw '便携 Python 缺少 python.exe。' }
 $runtimeHashes = [ordered]@{
-    'awdld.exe' = 'f0227d3345ca5ca4f564a531ddee2c2c6f512f88840057a2f23ae9f16e4a4d6a'
-    'winawdl_mt7925.exe' = '7dd05c8c66dc1c125f737e4b5c0e1bbbec3108896cc172dcf26be828e1b973e4'
+    'awdld.exe' = '7b4470c3445a589291ba0170d1d68024f866753640816dfbd2a1893dc60a18da'
+    'winawdl_mt7925.exe' = '4a19b7ae6818438f0f5e8e587b3a73cc5fc95241f3402eaa174a6dad2095cbe3'
     'wintun.dll' = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
 }
 $firmwareHashes = [ordered]@{
@@ -138,7 +138,7 @@ $manifest = [ordered]@{
     product = 'XiatiaoAirDrop'
     createdUtc = [DateTime]::UtcNow.ToString('o')
     radioBackend = $Backend
-    sourceRuntime = $(if($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-r40'})
+    sourceRuntime = $(if($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-local-0.2.14'})
     sourceReceiver = 'source/airdrop'
     files = $files
 }

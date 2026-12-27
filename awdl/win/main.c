@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* AWDL daemon for Windows: OWL's protocol core, driven by the radio daemon.
- * Usage: awdld [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] [-v].
+ * Usage: awdld [-c 6|44|149] [-A] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] [-v].
+ * -A: start on 6, automatically select between 6 and 149 while idle.
  * -n: no host adapter. -r: no device identities in the log. -s: spatial
  * streams to announce, 2 unless told. -l: announce the long guard interval
  * only. -j: microseconds to wait for the next TCP segment of a burst before
@@ -32,6 +33,8 @@
 static int shown_level = LOG_INFO;
 static int redact_log;
 static int observe_target;
+static int automatic, tune_failed;
+static struct channel_watch watch;
 static struct ether_addr target;
 static struct redactor redactor;
 /* The radio client's reader thread logs too. */
@@ -87,6 +90,30 @@ static void print_status(struct ev_loop *loop, ev_timer *timer, int revents) {
 	(void) loop;
 	(void) revents;
 	struct daemon_state *state = timer->data;
+	if (automatic) {
+		struct channel_windows windows;
+		uint64_t now = clock_time_us();
+		int current = radio_client_channel(winawdl_radio());
+		if (!winawdl_windows(&state->awdl_state, now, &windows)) {
+			watch.samples = 0;
+			return;
+		}
+		int next = winawdl_choose(&watch, &windows, current, now, winawdl_recent_tcp());
+		if (next && winawdl_safe_to_tune()) {
+			int result = radio_client_tune(winawdl_radio(), (uint8_t)next);
+			if (result < 0) {
+				log_error("automatic channel unconfirmed; stopping");
+				tune_failed = 1;
+				ev_win_stop(loop);
+				return;
+			}
+			winawdl_applied(&watch, &state->awdl_state, next, clock_time_us(), result == 0);
+			log_info("auto windows peers6=%u peers149=%u slots6=%u slots149=%u result=%s",
+				 windows.peers6, windows.peers149, windows.slots6, windows.slots149,
+				 result == 0 ? "applied" : "deferred");
+			if (result == 0) log_info("auto channel confirmed %d", next);
+		}
+	}
 	const struct awdl_stats *stats = &state->awdl_state.stats;
 	static unsigned int reports_left = 10;
 	if (observe_target && reports_left) {
@@ -114,9 +141,12 @@ int main(int argc, char *argv[]) {
 	int short_guard_interval = 1;
 	int option;
 	winawdl_join_segments(DEFAULT_JOIN_WAIT_US);
-	while ((option = getopt(argc, argv, "c:nrs:lj:t:vP:")) != -1) {
+	while ((option = getopt(argc, argv, "c:nrs:lj:t:vP:A")) != -1) {
 		if (option == 'c') {
 			channel = atoi(optarg);
+		} else if (option == 'A') {
+			automatic = 1;
+			winawdl_trial_fixed_channel(1);
 		} else if (option == 'P') {
 			struct ether_addr *addr = ether_aton(optarg);
 			if (!addr || (addr->ether_addr_octet[0] & 1)) return EXIT_FAILURE;
@@ -143,7 +173,7 @@ int main(int argc, char *argv[]) {
 				log_level++;
 		} else {
 			fprintf(stderr,
-				"usage: %s [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] "
+				"usage: %s [-c 6|44|149] [-A] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] "
 				"[-v]\n",
 				argv[0]);
 			return EXIT_FAILURE;
@@ -151,6 +181,7 @@ int main(int argc, char *argv[]) {
 	}
 	log_set_level(log_level);
 	shown_level = log_level;
+	if (automatic && (channel != 6 || observe_target || !host_name[0])) return EXIT_FAILURE;
 
 	struct awdl_chan chan;
 	if (channel_from_number(channel, &chan) < 0) {
@@ -168,6 +199,10 @@ int main(int argc, char *argv[]) {
 			  radio_client_channel(winawdl_radio()), channel);
 		awdl_free(&state);
 		return EXIT_FAILURE;
+	}
+	if (automatic) {
+		state.awdl_state.channel.current = chan;
+		log_info("auto channel confirmed %d", channel);
 	}
 	frame_fixup_announce(streams == 2, short_guard_interval,
 			     radio_client_width_mhz(winawdl_radio()));
@@ -191,5 +226,5 @@ int main(int argc, char *argv[]) {
 	ev_run(loop, 0);
 
 	awdl_free(&state);
-	return EXIT_SUCCESS;
+	return tune_failed ? 4 : EXIT_SUCCESS;
 }

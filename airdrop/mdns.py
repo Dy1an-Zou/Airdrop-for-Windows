@@ -212,13 +212,13 @@ class Browser:
                 self.sock.sendto(query(self.instances.questions()),
                                  (GROUP, PORT, 0, self.interface_index))
             except OSError as error:
-                logging.warning('mdns: query failed: %s', error)
+                logging.warning('mdns: query failed: %s', type(error).__name__)
         try:
             packet, sender = self.sock.recvfrom(MAX_PACKET)
         except TimeoutError:
             return self.instances.located()
         except OSError as error:
-            logging.warning('mdns: receive failed: %s', error)
+            logging.warning('mdns: receive failed: %s', type(error).__name__)
             time.sleep(MIN_REPLY_GAP_S)
             return self.instances.located()
         if sender[3] == self.interface_index:
@@ -311,7 +311,7 @@ class Announcer:
         try:
             self.sock.sendto(packet, (GROUP, PORT, 0, self.interface_index))
         except OSError as error:
-            logging.warning('mdns: send failed: %s', error)
+            logging.warning('mdns: send failed: %s', type(error).__name__)
 
     def _asked(self):
         """Wait for the next packet; True if it is a query for our service
@@ -322,15 +322,14 @@ class Announcer:
             return False
         except OSError as error:
             if not self.stopping.is_set():
-                logging.warning('mdns: receive failed: %s', error)
+                logging.warning('mdns: receive failed: %s', type(error).__name__)
                 time.sleep(MIN_REPLY_GAP_S)
             return False
         if sender[3] != self.interface_index:
             return False
         asked = question_names(packet) & self.service.names()
         if asked:
-            logging.info('mdns: %s asked for %s', sender[0].split('%')[0],
-                         ', '.join(sorted(asked)))
+            logging.info('mdns: service query')
         return bool(asked)
 
     def _run(self):

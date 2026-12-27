@@ -12,6 +12,7 @@ namespace Winawdl.Xiatiao;
 
 internal interface IRadioControl : IDisposable
 {
+    int ReceiverPort => ReceiverPorts.Preferred;
     event Action<string, string>? StateChanged;
     Task StartAsync();
     Task StopAsync();
@@ -23,6 +24,8 @@ public sealed class AppController : Observable, IDisposable
     private readonly string _data;
     private readonly bool _preview;
     private readonly Preferences _settings;
+    private readonly Store.HistoryTarget _history;
+    private bool _damagedSettings, _changingSettings, _firstRun;
     private readonly IRadioControl _radio;
     private ReceiverProcess? _receiver;
     private readonly HashSet<string> _receiveFolders = new(StringComparer.OrdinalIgnoreCase);
@@ -31,13 +34,19 @@ public sealed class AppController : Observable, IDisposable
     private int _intentVersion;
     private bool _recovering;
     private string _name, _status = "AirDrop 已关闭", _detail = "打开后，附近的 Apple 设备可以向你发送文件。", _error = "";
-    private object[]? _errorArguments;
+    // A local file operation must never replace the failure used by radio recovery.
+    private Exception? _fileWarning;
+    private (string Template, object[] Arguments)? _batchError;
+    private readonly DispatcherTimer _fileErrorTimer;
+    private bool _errorDismissed;
     private TaskCompletionSource<bool>? _radioStopped;
     private Task<bool>? _stopping;
     public event Action<string, string>? Notification;
     public event Action? ReceiveAccepted;
     public event Action? FilesReceived;
-    public ObservableCollection<ReceivedItem> Files { get; } = new();
+    public ObservableCollection<ReceivedItem> Files { get; }
+    private int? _liveCount;
+    private int LiveCount => _liveCount ??= Files.Count(f => f.IsLivePhoto);
     public ObservableCollection<TransferItem> Pending { get; } = new();
     public SenderController Sender { get; }
     public string DeviceName { get => _name; set { _name = value; Changed(); } }
@@ -78,11 +87,40 @@ public sealed class AppController : Observable, IDisposable
     public bool IsEnabled { get => _enabled; set { if ((!_busy || !value) && value != _enabled) _ = SetEnabledAsync(value); } }
     public bool IsBusy => _busy;
     public string StatusText => L.T(_status);
+    private int _channel;
+    private bool _automatic;
+    public string ChannelText => _channel == 0 ? "" :
+        L.F(_automatic ? "自动 · {0} GHz · 信道 {1}" : "{0} GHz · 信道 {1}",
+            _channel == 6 ? "2.4" : "5", _channel);
+    private void SetChannel(string? frame)
+    {
+        var (channel, automatic) = frame switch
+        {
+            "auto/6" => (6, true), "auto/149" => (149, true),
+            "fixed/6" => (6, false), "fixed/149" => (149, false),
+            _ => (0, false)
+        };
+        if (_channel == channel && _automatic == automatic) return;
+        (_channel, _automatic) = (channel, automatic);
+        Changed(nameof(ChannelText));
+        RecordState();
+    }
     public string StatusDetail => _detailIsLiteral ? _detail : L.T(_detail);
-    public string ErrorText => _errorArguments is null ? L.Error(_error) :
-        L.F(_error, _errorArguments.Select(argument => argument is Exception error ? L.Error(error.Message) : argument).ToArray());
-    public bool HasError => !string.IsNullOrEmpty(_error);
-    public string FileCountText => L.F("{0} 个文件", Files.Count);
+    public string ErrorText
+    {
+        get
+        {
+            var message = _errorDismissed ? "" : L.Error(_error);
+            if (_batchError is { } batch)
+                message = Append(message, L.F(batch.Template, batch.Arguments.Select(arg => arg is Exception e ? FileErrorText(e) : arg).ToArray()));
+            return _fileWarning is null ? message : Append(message, FileErrorText(_fileWarning));
+
+            static string Append(string previous, string text) => previous.Length == 0 ? text : previous + Environment.NewLine + text;
+        }
+    }
+    public bool HasError => (!_errorDismissed && _error.Length != 0) || _batchError is not null || _fileWarning is not null;
+    public ICommand DismissErrorCommand { get; }
+    public string FileCountText => L.F(LiveCount != 0 ? "{0} 项" : "{0} 个文件", Files.Count);
     public ICommand SaveNameCommand { get; }
     public ICommand BrowseFolderCommand { get; }
     public ICommand OpenFolderCommand { get; }
@@ -95,7 +133,15 @@ public sealed class AppController : Observable, IDisposable
     internal AppController(bool preview, string? dataRoot, IRadioControl radio)
     {
         _ui = Dispatcher.CurrentDispatcher; _preview = preview; _data = dataRoot ?? Store.Root; _radio = radio;
-        _settings = preview ? new() : Store.Read(Path.Combine(_data, "settings.json"), new Preferences());
+        _fileErrorTimer = new DispatcherTimer(DispatcherPriority.Background, _ui) { Interval = TimeSpan.FromSeconds(8) };
+        _fileErrorTimer.Tick += (_, _) => ClearTransientFileError();
+        DismissErrorCommand = new ActionCommand(_ =>
+        {
+            if (_fileWarning is not null) ClearTransientFileError();
+            else if (_batchError is not null) { _batchError = null; NotifyError(); }
+            else { _errorDismissed = true; NotifyError(); }
+        });
+        _settings = preview ? new() : Store.LoadPreferences(_data, out _damagedSettings, out _firstRun);
         _settings.Language = L.Normalize(_settings.Language);
         if (!preview) L.SetLanguage(_settings.Language);
         else _settings.Language = L.Language;
@@ -111,41 +157,242 @@ public sealed class AppController : Observable, IDisposable
         {
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
             _settings.AutoStart = key?.GetValue("XiatiaoAirDrop") is string;
-            foreach (var item in Store.Read(Path.Combine(_data, "history.json"), new List<ReceivedItem>()))
-                if (Path.IsPathFullyQualified(item.FullPath)) { item.LoadThumbnail(); Files.Add(item); }
+            var rows = Store.LoadHistory(_data, out _history, out var damagedHistory);
+            Files = new(LivePhotos.Group(rows));
+            if (damagedHistory)
+                _batchError = (string.IsNullOrEmpty(_history.Path)
+                    ? "接收记录和恢复副本均不可读。原件已保留，暂时无法保存新记录。"
+                    : "原接收记录不完整，已保留原件。新记录将单独保存到恢复副本。", Array.Empty<object>());
+            if (_damagedSettings) _error = "设置读取失败，接收已暂停。请检查名称和储存位置后手动开启。";
         }
+        else Files = new();
+        Files.CollectionChanged += (_, _) => _liveCount = null;
         SaveNameCommand = new ActionCommand(_ => Protect(SaveName));
         BrowseFolderCommand = new ActionCommand(_ => Protect(BrowseFolder));
-        OpenFolderCommand = new ActionCommand(_ => Protect(() => { Directory.CreateDirectory(SaveFolder); Open(SaveFolder); }));
-        OpenFileCommand = new ActionCommand(item => Protect(() => OpenItem(item, false)));
-        ShowFileCommand = new ActionCommand(item => Protect(() => OpenItem(item, true)));
-        ClearHistoryCommand = new ActionCommand(_ => Protect(() => { Files.Clear(); SaveHistory(); }));
+        OpenFolderCommand = new ActionCommand(_ => FileAction(() => { Directory.CreateDirectory(SaveFolder); Open(SaveFolder); }));
+        OpenFileCommand = new ActionCommand(item => FileAction(() => OpenItem(item, false)));
+        ShowFileCommand = new ActionCommand(item => FileAction(() => OpenItem(item, true)));
+        ClearHistoryCommand = new ActionCommand(_ => RemoveHistory(Files));
         OpenNoticesCommand = new ActionCommand(_ => Protect(() => Open(Path.Combine(AppContext.BaseDirectory, "licenses", "THIRD-PARTY-NOTICES.md"))));
         _radio.StateChanged += (state, detail) => Dispatch(() => RadioState(state, detail));
         L.Changed += LanguageChanged;
     }
-    public void StartSaved() { if (_settings.Enabled && !_preview) _ = SetEnabledAsync(true); }
-    private void Save() { if (!_preview) Store.Write(Path.Combine(_data, "settings.json"), _settings); }
-    private void SaveHistory() { if (!_preview) Store.Write(Path.Combine(_data, "history.json"), Files.ToArray()); Changed(nameof(FileCountText)); }
-    public void RemoveHistory(IEnumerable<ReceivedItem> items) => Protect(() =>
+    public void StartSaved()
     {
-        foreach (var item in items.ToArray()) Files.Remove(item);
-        SaveHistory();
-    });
-    public void ReportFileError(string message) => Error(message);
+        if (_preview) return;
+        if (!_settings.Enabled) { RecordState(); return; }
+        if (_firstRun)
+        {
+            try { Save(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _settings.Enabled = false;
+                Error("首次设置未能保存，接收已暂停。");
+                return;
+            }
+        }
+        _ = SetEnabledAsync(true);
+    }
+    private void Save()
+    {
+        if (_preview) return;
+        var path = Path.Combine(_data, "settings.json");
+        if (_damagedSettings && File.Exists(path))
+        {
+            var backup = path + ".unreadable";
+            if (!File.Exists(backup)) File.Copy(path, backup, false);
+            else if (!File.ReadAllBytes(path).SequenceEqual(File.ReadAllBytes(backup)))
+                throw new IOException("已有不同的损坏设置备份，原件已保留。");
+        }
+        Store.Write(path, _settings);
+        _damagedSettings = _firstRun = false;
+    }
+    private void SaveHistory(ReceivedItem[] records)
+    {
+        if (!_preview) _history.Save(LivePhotos.Expand(records).ToArray());
+    }
+    internal void ConfirmFiles(ReceivedItem[] old, ReceivedItem[] current)
+    {
+        if (old.Length != current.Length || old.Length == 0) throw new IOException(FileIdentity.Changed);
+        var updates = new Dictionary<ReceivedItem, ReceivedItem>();
+        for (int i = 0; i < old.Length; ++i)
+        {
+            if (!Files.Contains(old[i]) || !string.Equals(old[i].FullPath, current[i].FullPath, StringComparison.OrdinalIgnoreCase))
+                throw new IOException(FileIdentity.Changed);
+            FileIdentity.VerifiedPath(current[i]);
+            if (old[i].LiveVideo is { } before)
+            {
+                if (current[i].LiveVideo is not { } after ||
+                    !before.FullPath.Equals(after.FullPath, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException(FileIdentity.Changed);
+                FileIdentity.VerifiedPath(after);
+            }
+            else if (current[i].IsLivePhoto) throw new IOException(FileIdentity.Changed);
+            updates.Add(old[i], current[i]);
+        }
+        SaveHistory(Files.Select(f => updates.GetValueOrDefault(f, f)).ToArray());
+        foreach (var pair in updates) Files[Files.IndexOf(pair.Key)] = pair.Value;
+        RecordState();
+    }
+    public bool RemoveHistory(IEnumerable<ReceivedItem> items)
+    {
+        var selected = items.ToHashSet();
+        if (selected.Count == 0) return true;
+        // Do not announce a successful removal if it will be undone at the next launch.
+        try { SaveHistory(Files.Where(file => !selected.Contains(file)).ToArray()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            ReportFileError("接收记录未能保存：{0}", e);
+            return false;
+        }
+        if (ReferenceEquals(items, Files)) Files.Clear();
+        else foreach (var item in selected) Files.Remove(item);
+        Changed(nameof(FileCountText));
+        RecordState();
+        ClearTransientFileError();
+        return true;
+    }
+
+    // Shell recycling is one operation per physical file. A partial success
+    // must leave the remaining original visible and independently actionable.
+    internal bool RemoveRecycled(IEnumerable<ReceivedItem> completed)
+    {
+        var done = completed.ToHashSet();
+        if (done.Count == 0) return true;
+        static ReceivedItem Single(ReceivedItem item) => new()
+        {
+            FullPath = item.FullPath, ReceivedAt = item.ReceivedAt, Identity = item.Identity, Bytes = item.Bytes
+        };
+        var survivors = new Dictionary<ReceivedItem, ReceivedItem?>();
+        foreach (var row in Files)
+        {
+            if (done.Contains(row))
+                survivors[row] = row.LiveVideo is { } video && !done.Contains(video) ? Single(video) : null;
+            else if (row.LiveVideo is { } moved && done.Contains(moved))
+                survivors[row] = Single(row);
+        }
+        try { SaveHistory(Files.Select(row => survivors.GetValueOrDefault(row, row)).OfType<ReceivedItem>().ToArray()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            ReportFileError("接收记录未能保存：{0}", e);
+            return false;
+        }
+        foreach (var (row, left) in survivors)
+        {
+            if (left == null) Files.Remove(row);
+            else Files[Files.IndexOf(row)] = left;
+        }
+        Changed(nameof(FileCountText));
+        RecordState();
+        ClearTransientFileError();
+        return true;
+    }
+    private static string FileErrorText(Exception error) => error is FileNotFoundException { FileName: { Length: > 0 } name }
+        ? L.F("找不到文件“{0}”。文件可能已移动或删除，接收记录仍保留。", Path.GetFileName(name))
+        : L.Error(error.Message);
+    internal void FileAction(Action action)
+    {
+        try { action(); ClearTransientFileError(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException or
+            System.Security.SecurityException or InvalidOperationException) { ReportFileError(e); }
+    }
+    public void ReportFileError(string message) => ReportFileError(new IOException(message));
+    internal void ReportFileError(Exception error)
+    {
+        _fileErrorTimer.Stop();
+        _fileWarning = error;
+        if (error is FileNotFoundException { FileName: { } path })
+            foreach (var file in Files.Where(f => string.Equals(f.FullPath, path, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(f.LiveVideo?.FullPath, path, StringComparison.OrdinalIgnoreCase)))
+                file.RefreshAvailability();
+        _fileErrorTimer.Start();
+        NotifyError();
+    }
+    // Preserve partial operation counts until acknowledged, even when a later transfer succeeds.
     public void ReportFileError(string template, params object[] arguments)
     {
-        _error = template; _errorArguments = arguments;
-        Changed(nameof(ErrorText)); Changed(nameof(HasError)); RecordState();
+        _fileErrorTimer.Stop();
+        _fileWarning = null;
+        _batchError = (template, arguments);
+        NotifyError();
+    }
+    internal void ClearTransientFileError()
+    {
+        if (_fileWarning is null) return;
+        _fileErrorTimer.Stop();
+        _fileWarning = null;
+        NotifyError();
     }
     private void SaveName()
     {
         var name = DeviceName.Trim();
-        if (name.Length == 0 || Encoding.UTF8.GetByteCount(name) > 63 || name.Any(char.IsControl)) throw new IOException("名称请使用 1–63 个 UTF-8 字节，不能包含控制字符。");
-        _receiver?.Send(new { @do = "set", name });
-        _settings.Name = name; DeviceName = name; Save(); ClearError();
-        if (_enabled) Status("接收已开启", "名称已保存，新的发送请求将使用这个名称。");
+        if (!Store.ValidName(name))
+            throw new IOException("名称请使用 1–63 个 UTF-8 字节，不能包含路径符号或控制字符。");
+        _ = ApplySettingAsync("name", name);
     }
+
+    internal static bool AcceptedSetting(JsonElement reply, string field, string value)
+    {
+        if (!reply.TryGetProperty("refused", out var refused) || refused.ValueKind != JsonValueKind.Object ||
+            refused.EnumerateObject().Any() || !reply.TryGetProperty(field, out var actual) || actual.ValueKind != JsonValueKind.String)
+            return false;
+        if (field == "name") return actual.GetString() == value;
+        return string.Equals(Path.TrimEndingDirectorySeparator(actual.GetString()!), Path.TrimEndingDirectorySeparator(value),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal async Task ApplySettingAsync(string field, string value)
+    {
+        if (_changingSettings || _busy || _shuttingDown) { Error("请等待上一次设置生效。"); return; }
+        var name = field == "name";
+        var before = name ? _settings.Name : _settings.Folder;
+        var process = _receiver;
+        var mayHaveChanged = false;
+        _changingSettings = true;
+        try
+        {
+            if (name && !Store.ValidName(value)) throw new IOException("名称请使用 1–63 个 UTF-8 字节，不能包含路径符号或控制字符。");
+            if (!name && !Directory.Exists(value)) throw new IOException("目标文件夹不存在。");
+            if (process is not null)
+            {
+                // A transfer may start as soon as the receiver handles this command,
+                // even when the settings file subsequently fails to commit.
+                if (!name) _receiveFolders.Add(Path.GetFullPath(value));
+                mayHaveChanged = true;
+                var reply = await process.ChangeAsync(field, value);
+                if (!AcceptedSetting(reply, field, value) || !ReferenceEquals(process, _receiver) || _disposed)
+                    throw new IOException("接收服务未确认设置，已取消本次修改。");
+            }
+            if (name) _settings.Name = value; else _settings.Folder = value;
+            Save();
+            if (name) DeviceName = value;
+            else { _receiveFolders.Add(value); Changed(nameof(SaveFolder)); }
+            ClearError();
+            if (name && _enabled && Pending.Count == 0) Status("接收已开启", "名称已保存，新的发送请求将使用这个名称。");
+        }
+        catch (Exception error)
+        {
+            if (name) { _settings.Name = before; DeviceName = before; } else _settings.Folder = before;
+            if (mayHaveChanged && process is not null && ReferenceEquals(process, _receiver) && !_disposed)
+            {
+                try
+                {
+                    var restored = await process.ChangeAsync(field, before);
+                    if (!AcceptedSetting(restored, field, before)) throw new IOException();
+                }
+                catch
+                {
+                    if (ReferenceEquals(process, _receiver) && !_disposed)
+                        RadioFault("无法确认设置已恢复，接收已暂停。请重新开启。");
+                    return;
+                }
+            }
+            if (!_disposed) Error(error is TimeoutException ? "接收服务未确认设置，已取消本次修改。" : error.Message);
+        }
+        finally { _changingSettings = false; }
+    }
+
     private void BrowseFolder()
     {
         if (Pending.Count != 0) throw new IOException("请等当前来件传输结束，再更换储存位置。");
@@ -155,13 +402,15 @@ public sealed class AppController : Observable, IDisposable
         Store.ReceivedPath(chosen, ".xiatiao-path-check");
         var probe = Path.Combine(chosen, ".xiatiao-" + Guid.NewGuid().ToString("N"));
         using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose)) { }
-        _receiver?.Send(new { @do = "set", folder = chosen });
-        _settings.Folder = chosen; _receiveFolders.Add(chosen); Save(); Changed(nameof(SaveFolder)); ClearError();
+        if (Pending.Count != 0) throw new IOException("请等当前来件传输结束，再更换储存位置。");
+        _ = ApplySettingAsync("folder", chosen);
     }
     private void OpenItem(object? item, bool reveal)
     {
         if (item is not ReceivedItem file || !Files.Contains(file)) return;
-        if (!file.Exists) throw new IOException("文件已被移动或删除，历史记录仍保留。");
+        file.RefreshAvailability();
+        if (reveal) ReceivedFileActions.RegularFile(file.FullPath);
+        else FileIdentity.VerifiedPath(file);
         if (reveal)
         {
             var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = true };
@@ -170,7 +419,7 @@ public sealed class AppController : Observable, IDisposable
         else
         {
             // Never launch an executable/script received over the radio from a thumbnail click.
-            var allowed = new[] { ".jpg", ".jpeg", ".png", ".heic", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".pdf", ".txt", ".mp4", ".mov", ".mp3", ".wav", ".m4a" };
+            var allowed = new[] { ".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".pdf", ".txt", ".mp4", ".mov", ".mp3", ".wav", ".m4a" };
             if (!allowed.Contains(Path.GetExtension(file.FullPath).ToLowerInvariant())) { OpenItem(file, true); return; }
             Open(file.FullPath);
         }
@@ -181,9 +430,19 @@ public sealed class AppController : Observable, IDisposable
         if ((_busy && enabled) || _disposed || _shuttingDown) return;
         var intent = ++_intentVersion;
         _enabled = enabled; _busy = true; _recovering = false; _receiverWasReady = false; NotifyState();
+        SetChannel(null);
         try
         {
-            if (_settings.Enabled != enabled) { _settings.Enabled = enabled; Save(); }
+            if (_settings.Enabled != enabled)
+            {
+                var previous = _settings.Enabled;
+                try { _settings.Enabled = enabled; Save(); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (enabled) { _settings.Enabled = previous; throw; }
+                    Error("关闭偏好未能保存。正在停止接收，下次启动时可能仍会开启。");
+                }
+            }
             if (_preview) { _busy = false; Status(enabled ? "接收已开启" : "AirDrop 已关闭", "预览模式"); NotifyState(); return; }
             if (enabled)
             {
@@ -204,6 +463,13 @@ public sealed class AppController : Observable, IDisposable
     private void RadioState(string state, string detail)
     {
         if (_disposed) return;
+        if (state == "channel")
+        {
+            if (_enabled && !_shuttingDown && !_faultCleanup && _radioStopped is null) SetChannel(detail);
+            return;
+        }
+        if ((state == "off" && (!_enabled || _radioStopped is not null)) ||
+            state is "disconnected" or "retry" or "error") SetChannel(null);
         if (state == "on")
         {
             if (!_enabled || _faultCleanup || _shuttingDown || _radioStopped is not null) return;
@@ -215,7 +481,7 @@ public sealed class AppController : Observable, IDisposable
                     receiver.Event += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) HandleEvent(message); });
                     receiver.Failed += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) RadioFault(message); });
                     _receiveFolders.Clear(); _receiveFolders.Add(Path.GetFullPath(SaveFolder));
-                    receiver.Start(_settings.Name, SaveFolder, _data);
+                    receiver.Start(_settings.Name, SaveFolder, _data, port: _radio.ReceiverPort);
                     Status("正在开启…", "无线连接已就绪，正在启动接收服务。");
                 }
             }
@@ -227,14 +493,15 @@ public sealed class AppController : Observable, IDisposable
             if (_enabled) return; // A STOP reply cannot revoke a newer switch-on request.
             _busy = false; Sender.SetReady(false); Status("AirDrop 已关闭", detail); NotifyState();
         }
-        else if (state == "disconnected" && _enabled && _receiverWasReady && !_automaticRetryUsed && !_shuttingDown)
+        else if ((state == "retry" || (state == "disconnected" && _receiverWasReady)) && _enabled &&
+            !_automaticRetryUsed && !_shuttingDown && !_faultCleanup)
         {
             _receiverWasReady = false; _automaticRetryUsed = true; _recovering = true; _faultCleanup = true;
             _busy = true; Sender.SetReady(false); Error(detail);
             Status("正在恢复无线连接…", "正在确认旧连接已关闭，然后重新开启接收。"); NotifyState();
             _ = RecoverConnectionAsync(_intentVersion);
         }
-        else if (state is "error" or "disconnected") RadioFault(detail);
+        else if (state is "error" or "disconnected" or "retry") RadioFault(detail);
         else if (!_faultCleanup && ((state == "starting" && _enabled) || (state == "stopping" && !_enabled)))
         {
             _busy = true; Status(state == "starting" ? "正在开启…" : "正在关闭…", detail); NotifyState();
@@ -263,6 +530,7 @@ public sealed class AppController : Observable, IDisposable
     }
     private void RadioFault(string detail, bool requestCleanup = true)
     {
+        SetChannel(null);
         var pending = TakeStopReply();
         pending?.TrySetResult(false);
         if (pending is not null && _enabled) return; // A retry is waiting for this STOP reply.
@@ -333,7 +601,7 @@ public sealed class AppController : Observable, IDisposable
                         item.Update("等待发送端传输…", transferring: true);
                         ReceiveAccepted?.Invoke();
                     }
-                    else { Pending.Remove(item); Status(_enabled ? "接收已开启" : "AirDrop 已关闭", "本次请求已结束。"); }
+                    else { Pending.Remove(item); FinishReceive("本次请求已结束。"); }
                     break;
                 case "incoming":
                     Status("正在接收文件", item?.SourceDescription ?? "文件传输中…", detailIsLiteral: item is { FileCount: null });
@@ -343,47 +611,135 @@ public sealed class AppController : Observable, IDisposable
                 case "stored":
                     if (item is null) break;
                     Pending.Remove(item);
-                    var folder = Path.GetFullPath(Text(message, "folder"));
-                    if (!_receiveFolders.Contains(folder) && !_preview) throw new IOException("接收文件目录与当前设置不一致");
-                    var records = new List<ReceivedItem>();
-                    foreach (var entry in message.GetProperty("names").EnumerateArray())
-                    {
-                        var path = Store.ReceivedPath(folder, entry.GetString() ?? ""); var file = new FileInfo(path);
-                        if (!file.Exists) throw new IOException("接收服务报告完成，但文件未找到");
-                        var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = DateTimeOffset.Now };
-                        record.LoadThumbnail(); records.Add(record);
-                    }
-                    if (records.Count == 0) break;
-                    foreach (var record in records) Files.Insert(0, record);
-                    SaveHistory();
-                    Status("接收已开启", "文件已收到，可以继续发送。");
-                    FilesReceived?.Invoke(); break;
-                case "lost": if (item is not null) Pending.Remove(item); Error("本次传输中断：" + Text(message, "reason")); break;
+                    HandleStored(message);
+                    break;
+                case "log_unavailable":
+                    ReportFileError("诊断日志暂时无法写入，文件收发仍将继续。");
+                    break;
+                case "link_limit":
+                    ReportFileError("一次最多接收 16 个网页链接，已拒绝整批，请分批发送。", Array.Empty<object>());
+                    break;
+                case "link_failed":
+                    if (item is null) break;
+                    Pending.Remove(item);
+                    var saved = message.GetProperty("names").GetArrayLength();
+                    var count = message.GetProperty("total").GetInt32();
+                    if (saved != 0 && !HandleStored(message, partial: true)) break;
+                    if (saved == 0) FinishReceive("本次请求已结束。");
+                    ReportFileError("已保存 {0}/{1} 个网页链接。请检查储存位置。", saved, count);
+                    break;
+                case "lost":
+                    if (item is null) break;
+                    Pending.Remove(item);
+                    FinishReceive("本次请求已结束。");
+                    ReportFileError("本次传输中断：{0}", Text(message, "reason"));
+                    break;
                 case "fatal": case "error": Error("接收服务：" + Text(message, "detail", Text(message, "reason"))); break;
             }
         }
-        catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException or KeyNotFoundException) { Error(e.Message); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or KeyNotFoundException) { Error(e.Message); }
+    }
+    private bool HandleStored(JsonElement message, bool partial = false)
+    {
+        // Validate the entire batch before changing history or announcing a receipt.
+        var records = new List<ReceivedItem>();
+        try
+        {
+            var folder = Path.GetFullPath(Text(message, "folder"));
+            if (!_receiveFolders.Contains(folder) && !_preview) throw new IOException("接收文件目录与当前设置不一致");
+            var names = message.GetProperty("names");
+            var stamped = message.TryGetProperty("identities", out var stamps) && stamps.ValueKind == JsonValueKind.Array &&
+                stamps.GetArrayLength() == names.GetArrayLength();
+            foreach (var entry in names.EnumerateArray())
+            {
+                var path = Store.ReceivedPath(folder, entry.GetString() ?? "");
+                var file = new FileInfo(path);
+                if (!file.Exists) throw new IOException("接收服务报告完成，但文件未找到");
+                // Never upgrade a later occupant of this path to a trusted receipt.
+                var stamp = stamped && stamps[records.Count].ValueKind == JsonValueKind.String
+                    ? stamps[records.Count].GetString() : null;
+                var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = DateTimeOffset.Now,
+                    Identity = stamp, UnverifiedReceipt = string.IsNullOrEmpty(stamp) };
+                records.Add(record);
+            }
+            if (records.Count == 0) throw new IOException("接收服务报告完成，但文件未找到");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or KeyNotFoundException)
+        {
+            FinishReceive("本次请求已结束。");
+            ReportFileError("未能确认本批接收文件：{0}", e);
+            return false;
+        }
+        var rows = LivePhotos.Group(records, message.TryGetProperty("live", out var live) ? live : null);
+        foreach (var record in rows) Files.Insert(0, record);
+        Changed(nameof(FileCountText));
+        try { SaveHistory(Files.ToArray()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            FinishReceive("文件已收到，但接收记录未保存。");
+            ReportFileError("接收记录未能保存：{0}", e);
+            return false;
+        }
+        ClearTransientFileError();
+        FinishReceive(partial ? "本次请求已结束。" : "文件已收到，可以继续发送。");
+        FilesReceived?.Invoke();
+        return true;
+    }
+    private void FinishReceive(string detail)
+    {
+        if (!_enabled || _shuttingDown || _faultCleanup || _recovering) return;
+        var next = Pending.FirstOrDefault(transfer => transfer.IsTransferring);
+        if (next is null) Status("接收已开启", detail);
+        else Status("正在接收文件", next.SourceDescription, detailIsLiteral: next.FileCount is null);
     }
     private static string Text(JsonElement message, string key, string fallback = "") => message.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? fallback : fallback;
     private void Dispatch(Action action) { if (!_disposed) _ui.BeginInvoke(() => { if (!_disposed) action(); }); }
     private void Protect(Action action) { try { action(); } catch (Exception e) { Error(e.Message); } }
-    private void ClearError() { _error = ""; _errorArguments = null; Changed(nameof(ErrorText)); Changed(nameof(HasError)); }
-    private void Error(string message) { _error = message; _errorArguments = null; Changed(nameof(ErrorText)); Changed(nameof(HasError)); RecordState(); }
-    private void Status(string status, string detail, bool detailIsLiteral = false) { _status = status; _detail = detail; _detailIsLiteral = detailIsLiteral; Changed(nameof(StatusText)); Changed(nameof(StatusDetail)); RecordState(); }
+    private void NotifyError() { Changed(nameof(ErrorText)); Changed(nameof(HasError)); RecordState(); }
+    private void ClearError() => Error("");
+    private void Error(string message) { _error = message; _errorDismissed = false; NotifyError(); }
+    private void Status(string status, string detail, bool detailIsLiteral = false)
+    {
+        bool titleChanged = status != _status;
+        bool detailChanged = detail != _detail || detailIsLiteral != _detailIsLiteral;
+        (_status, _detail, _detailIsLiteral) = (status, detail, detailIsLiteral);
+        if (titleChanged) Changed(nameof(StatusText));
+        if (detailChanged) Changed(nameof(StatusDetail));
+        RecordState();
+    }
     private void NotifyState() { Changed(nameof(IsEnabled)); Changed(nameof(IsBusy)); RecordState(); }
     private void Notify(string title, string detail) => Notification?.Invoke(L.T(title), L.T(detail));
     private void LanguageChanged(object? sender, EventArgs args)
     {
         Changed(nameof(Language)); Changed(nameof(StatusText)); Changed(nameof(StatusDetail)); Changed(nameof(ErrorText)); Changed(nameof(FileCountText));
+        Changed(nameof(ChannelText));
         foreach (var file in Files) file.RefreshLanguage();
         foreach (var item in Pending) item.RefreshLanguage();
         Sender.RefreshLanguage();
     }
+    // Progress belongs to the transfer items. Publish the diagnostic file only
+    // when one of its fields changes; a failed write must remain retryable.
+    private readonly record struct RuntimeState(bool Enabled, bool Busy, string Status, string Detail, string Error,
+        bool Sending, string SendStatus, int Channel, bool Automatic, int LivePhotos);
+    private RuntimeState? _written;
     private void RecordState()
     {
         if (_preview) return;
-        try { Store.Write(Path.Combine(_data, "runtime-state.json"), new { updatedUtc = DateTimeOffset.UtcNow, enabled = _enabled, busy = _busy, status = _status, detail = _detail, error = _error, processId = Environment.ProcessId, sending = Sender.IsSending, sendStatus = Sender.StatusText }); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        var state = new RuntimeState(_enabled, _busy, _status, _detail, ErrorText, Sender.IsSending,
+            Sender.StatusText, _channel, _automatic, LiveCount);
+        if (_written == state) return;
+        try
+        {
+            Store.Write(Path.Combine(_data, "runtime-state.json"), new
+            {
+                updatedUtc = DateTimeOffset.UtcNow, enabled = state.Enabled, busy = state.Busy,
+                status = state.Status, detail = state.Detail, error = state.Error, processId = Environment.ProcessId,
+                sending = state.Sending, sendStatus = state.SendStatus, channel = state.Channel,
+                autoChannel = state.Automatic, livePhotos = state.LivePhotos
+            });
+            _written = state;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _written = null; }
     }
     internal void Preview(bool filled, string? image = null)
     {
@@ -411,5 +767,5 @@ public sealed class AppController : Observable, IDisposable
         try { return _preview || await StopReceiverAndRadioAsync(); }
         catch { _shuttingDown = false; _busy = false; NotifyState(); throw; }
     }
-    public void Dispose() { _disposed = true; L.Changed -= LanguageChanged; _receiver?.Dispose(); _radio.Dispose(); }
+    public void Dispose() { _disposed = true; Sender.ReleaseFiles(); _fileErrorTimer.Stop(); L.Changed -= LanguageChanged; _receiver?.Dispose(); _radio.Dispose(); }
 }

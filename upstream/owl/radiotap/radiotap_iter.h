@@ -67,7 +67,7 @@ struct ieee80211_radiotap_iterator {
 	const struct ieee80211_radiotap_namespace *current_namespace;
 
 	unsigned char *_arg, *_next_ns_data;
-	uint32_t *_next_bitmap;
+	uint8_t *_next_bitmap; /* bitmap words need not be naturally aligned */
 
 	unsigned char *this_arg;
 	const struct radiotap_override *overrides;	/* Only for RADIOTAP_SUPPORT_OVERRIDES */

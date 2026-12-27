@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Run the existing native offline recipes in the same isolated build slot
+       as the application. No installed program, device or driver is started. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <MutationFlag Condition="'$(RadioMutations)' == 'true'">--mutations</MutationFlag>
+  </PropertyGroup>
+  <Target Name="BuildNativeRuntime" AfterTargets="Build">
+    <Error Condition="'$(ArtifactsPath)' == '' or '$(NativePython)' == '' or '$(NativeClang)' == '' or '$(VcRoot)' == '' or '$(WinSdk)' == ''"
+           Text="Provide ArtifactsPath, NativePython, NativeClang, VcRoot and WinSdk." />
+    <PropertyGroup>
+      <NativeDir>$(ArtifactsPath)\radio-runtime</NativeDir>
+      <RepoDir>$(MSBuildProjectDirectory)\..\..</RepoDir>
+      <ToolArgs>--vc-root &quot;$(VcRoot)&quot; --sdk-root &quot;$(WinSdk)&quot;</ToolArgs>
+    </PropertyGroup>
+    <MakeDir Directories="$(NativeDir)\tmp"/>
+    <Exec WorkingDirectory="$(RepoDir)" EnvironmentVariables="TEMP=$(NativeDir)\tmp;TMP=$(NativeDir)\tmp"
+          Command="&quot;$(NativePython)&quot; -I -B awdl\build_clang.py $(ToolArgs) --out &quot;$(NativeDir)\awdl&quot; --clang &quot;$(NativeClang)&quot;" />
+    <Exec WorkingDirectory="$(RepoDir)" EnvironmentVariables="TEMP=$(NativeDir)\tmp;TMP=$(NativeDir)\tmp"
+          Command="&quot;$(NativePython)&quot; -I -B radio\build_mt7925.py $(ToolArgs) --out &quot;$(NativeDir)\radio&quot; $(MutationFlag)" />
+  </Target>
+</Project>

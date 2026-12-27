@@ -84,6 +84,29 @@ static DWORD wait_for_ip6(const NET_LUID *luid, MIB_IPINTERFACE_ROW *row) {
 	}
 }
 
+// Only called immediately before a proposed change. A socket waiting for
+// confirmation can have no traffic for a long time. An uncertain state is busy.
+int host_if_tcp_busy(const struct host_if *host) {
+    DWORD bytes = 0;
+    if (!host || GetTcp6Table(NULL, &bytes, FALSE) != ERROR_INSUFFICIENT_BUFFER ||
+        bytes < sizeof(DWORD) || bytes > 16 * 1024 * 1024) return 1;
+    MIB_TCP6TABLE *table = malloc(bytes);
+    if (!table) return 1;
+    int busy = GetTcp6Table(table, &bytes, FALSE) != NO_ERROR;
+    if (!busy) {
+        for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+            const MIB_TCP6ROW *row = &table->table[i];
+            if (row->State != MIB_TCP_STATE_LISTEN && row->State != MIB_TCP_STATE_CLOSED &&
+                row->State != MIB_TCP_STATE_TIME_WAIT && IN6_ADDR_EQUAL(&row->LocalAddr, &host->address)) {
+                busy = 1;
+                break;
+            }
+        }
+    }
+    free(table);
+    return busy;
+}
+
 static DWORD configure_ip6(const struct host_if *host) {
 	MIB_IPINTERFACE_ROW row;
 	DWORD error = wait_for_ip6(&host->luid, &row);

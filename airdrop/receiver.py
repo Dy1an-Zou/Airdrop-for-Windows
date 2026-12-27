@@ -91,6 +91,12 @@ class Watcher:
     def upload_failed(self, token, reason):
         pass
 
+    def link_failed(self, token, names, total, folder):
+        self.upload_failed(token, 'link storage failed')
+
+    def links_refused(self, limit):
+        pass
+
 
 class AskGate:
     """Token buckets limiting how often asks get through: one per sender
@@ -156,12 +162,12 @@ class Receiver(ThreadingHTTPServer):
         with self._live_lock:
             busy = len(self.live) >= MAX_CONNECTIONS
         if busy:
-            logging.warning('connection from [%s]:%s refused: %d already open',
-                            client_address[0], client_address[1], MAX_CONNECTIONS)
+            logging.warning('connection limit reached: %d', MAX_CONNECTIONS)
         return not busy
 
     def process_request(self, request, client_address):
-        logging.info('connection from [%s]:%s', client_address[0], client_address[1])
+        if not self.settings.redact:
+            logging.info('connection from [%s]:%s', client_address[0], client_address[1])
         with self._live_lock:
             self.live.add(request)
         super().process_request(request, client_address)
@@ -190,7 +196,10 @@ class Receiver(ThreadingHTTPServer):
         # and one that stopped waiting is gone before its answer is written.
         if isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLEOFError, HandshakeFailed)):
             return
-        super().handle_error(request, client_address)
+        if self.settings.redact:
+            logging.warning('request failed: %s', type(sys.exc_info()[1]).__name__)
+        else:
+            super().handle_error(request, client_address)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -223,8 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.request.do_handshake()
         except OSError as error:
-            logging.info('TLS handshake with [%s]:%s failed: %s',
-                         self.client_address[0], self.client_address[1], error)
+            logging.info('handshake failed: %s', type(error).__name__)
             raise HandshakeFailed from error
         super().setup()
 
@@ -235,7 +243,8 @@ class Handler(BaseHTTPRequestHandler):
         return super().handle_expect_100()
 
     def reject(self, status, reason):
-        logging.warning('%s rejected: %s', self.path, reason)
+        if not self.server.settings.redact:
+            logging.warning('%s rejected: %s', self.path, reason)
         self.send_response(status)
         self.send_header('Content-Length', '0')
         self.send_header('Connection', 'close')
@@ -289,25 +298,23 @@ class Handler(BaseHTTPRequestHandler):
         try:
             ask = plistlib.loads(body)
         except Exception as error:
-            logging.error('ask: undecodable %d-byte body: %r', len(body), error)
+            logging.error('ask: undecodable %d-byte body', len(body))
             ask = {}
         logging.debug('ask: %s', transfer.outline(ask))
         files = ask.get('Files') or []
         items = ask.get('Items') or []
         kinds = ask.get('TransferType') or {}
-        sender = ask.get('SenderComputerName')
-        names = [str(f.get('FileName')) for f in files]
-        if self.server.settings.redact:
-            # A sender may give a whole path as a file's name.
-            sender = 'a sender'
-            names = [PATH_SEPARATOR.split(name)[-1] for name in names]
-        logging.info('ask from %s (%s): type %s, %d item(s): %s',
-                     sender, ask.get('SenderModelName'),
-                     ','.join(kinds) or '?', len(files),
-                     '; '.join(f"{name} {f.get('FileType')} {f.get('FileSize')}B"
-                               for name, f in zip(names, files, strict=True)) or '-')
+        logging.info('offer: %d files, %d items', len(files), len(items))
         if len(items) > transfer.MAX_ARCHIVE_MEMBERS:
             self.reject(413, f'Ask exceeds {transfer.MAX_ARCHIVE_MEMBERS}-item limit')
+            return
+        web = [item for item in items if transfer.is_web_link(item)] if 'links' in kinds else []
+        if 'links' in kinds and (not web or len(web) != len(items) or files):
+            self.reject(422, 'unsupported link batch')
+            return
+        if len(web) > MAX_LINKS_PER_ASK:
+            self.server.watcher.links_refused(MAX_LINKS_PER_ASK)
+            self.reject(413, 'too many links')
             return
         if not self.server.ask_gate.allow(self.client_address[0]):
             self.reject(DECLINED_STATUS, 'too many asks; this one is declined')
@@ -319,27 +326,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         # A link transfer has no /Upload: the URL is in Items, so accepting
         # the Ask is the transfer. It is stored and never opened.
-        if 'links' in kinds:
+        if web:
+            token, self.accepted = self.accepted, None
+            folder = self.server.settings.dest
             links = []
-            for item in items:
-                if not transfer.is_web_link(item):
-                    logging.warning('ask: ignoring non-web item %.80r', item)
-                    continue
-                if len(links) >= MAX_LINKS_PER_ASK:
-                    logging.warning('ask: more than %d links; the rest are ignored',
-                                    MAX_LINKS_PER_ASK)
-                    break
-                stored = transfer.store_link(item, self.server.settings.dest)
-                logging.info('link stored as %s', stored)
-                links.append(stored)
-            watcher.stored(self.accepted, links)
+            try:
+                for url in web:
+                    links.append(transfer.store_link(url, folder))
+            except (OSError, ValueError) as error:
+                watcher.link_failed(token, links, len(web), folder)
+                self.reject(507 if isinstance(error, OSError) else 422, 'link storage failed')
+                return
+            if hasattr(token, 'folder'):
+                token.folder = folder
+            watcher.stored(token, links)
         self.answer(self.identity_plist())
 
     def receive_archive(self, extractor, budget, plan, deadline, tid):
         """Store the upload's files as they arrive; returns their names and
         whether the body ended. An iPhone never ends the body of a video or a
         Live Photo."""
-        dest = self.server.settings.dest
+        dest = extractor.dest
 
         def expect_little_more():
             deadline.idle_seconds = transfer.END_MARKER_WAIT_SECONDS
@@ -377,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
         if not transfer.UPLOAD_SLOTS.acquire(blocking=False):
             self.reject(503, 'too many uploads in progress')
             return
-        tid = transfer.safe_name(self.headers.get('TransferID', ''), 'upload')
+        tid = secrets.token_hex(4) if settings.redact else transfer.safe_name(self.headers.get('TransferID', ''), 'upload')
         watcher = self.server.watcher
         token = watcher.upload_started(self.accepted, tid, announced_bytes(self.headers))
         self.accepted = None
@@ -390,20 +397,21 @@ class Handler(BaseHTTPRequestHandler):
         refused = None
         extractor = None
         try:
-            budget = transfer.ReceiveBudget(settings.dest, settings.max_receive_percent)
+            destination = getattr(token, 'folder', None) or settings.dest
+            budget = transfer.ReceiveBudget(destination, settings.max_receive_percent)
             plan = transfer.body_plan(self.headers, budget.byte_limit)
             logging.info('upload %s: sender announces %s bytes; %d%% of %d '
                          'free bytes allows %d', tid,
-                         self.headers.get('TotalBytes', 'no number of'),
+                         announced_bytes(self.headers),
                          budget.percent, budget.free_bytes, budget.byte_limit)
             if self.headers.get('Expect', '').lower() == '100-continue':
                 self.send_response_only(100)
                 self.end_headers()
             extractor = transfer.StreamExtractor(
-                settings.dest, budget.byte_limit,
+                destination, budget.byte_limit,
                 on_progress=lambda done: watcher.upload_progress(token, done))
             written, ended = self.receive_archive(extractor, budget, plan, deadline, tid)
-            logging.info('upload %s: stored %s', tid, ', '.join(written))
+            logging.info('stored %d files', len(written))
         except TimeoutError as error:
             expected = plan[1] if plan else None
             refused = 408, f'upload {tid}: {deadline.stall_report(error, expected)}'
@@ -442,7 +450,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, fmt, *args):
-        logging.info('%s %s', self.client_address[0], fmt % args)
+        if not self.server.settings.redact:
+            logging.info('%s %s', self.client_address[0], fmt % args)
+
+    def log_request(self, code='-', size='-'):
+        if self.server.settings.redact:
+            endpoint = getattr(self, 'path', None)
+            logging.info('response %s %s', endpoint if endpoint in ('/Ask', '/Upload', '/Discover') else 'other', code)
+        else:
+            super().log_request(code, size)
 
 
 def announced_bytes(headers):

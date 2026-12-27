@@ -21,6 +21,7 @@ void host_if_close(struct host_if *host);
  * read has returned 0, so read until then before waiting. */
 void *host_if_read_event(const struct host_if *host);
 unsigned long host_if_index(const struct host_if *host);
+int host_if_tcp_busy(const struct host_if *host);
 
 /* Copies the next packet the host sent into `packet`, which must hold
  * HOST_IF_MAX_PACKET bytes. Returns its length, or 0 when none is waiting. */

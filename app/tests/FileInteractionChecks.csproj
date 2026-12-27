@@ -5,4 +5,22 @@
     <AssemblyName>Xiatiao.FileInteractionChecks</AssemblyName>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../XiatiaoAirDrop.csproj"/></ItemGroup>
+  <Target Name="CheckFileInteractions" AfterTargets="Build" Condition="'$(RunFileInteractionChecks)' == 'true'">
+    <Exec Command="dotnet &quot;$(TargetDir)XiatiaoAirDrop.dll&quot; --xiatiao-host-check" />
+    <Exec Command="dotnet &quot;$(TargetDir)XiatiaoAirDrop.dll&quot; --xiatiao-ui-check &quot;$(TargetDir)checks/ui&quot;" />
+    <ItemGroup Condition="'$(CheckReceiverRoot)' != ''">
+      <PythonFixture Include="$(CheckReceiverRoot)/python/**/*" />
+      <ReceiverFixture Condition="Exists('$(MSBuildProjectDirectory)/../../airdrop/engine.py')" Include="$(MSBuildProjectDirectory)/../../airdrop/*.py;$(MSBuildProjectDirectory)/../../airdrop/airdrop-beacon.ps1" />
+      <ReceiverFixture Condition="!Exists('$(MSBuildProjectDirectory)/../../airdrop/engine.py')" Include="$(CheckReceiverRoot)/receiver/*.py;$(CheckReceiverRoot)/receiver/airdrop-beacon.ps1" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PythonFixture)" DestinationFolder="$(TargetDir)python/%(RecursiveDir)" />
+    <Copy SourceFiles="@(ReceiverFixture)" DestinationFolder="$(TargetDir)receiver/%(RecursiveDir)" />
+    <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/receiver_speed_checks.py&quot; --emit-live &quot;$(TargetDir)checks/pvt&quot;" />
+    <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot; --loopback --check-live-receipt" />
+    <Exec Condition="'$(CheckReceiverRoot)' == ''" Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot;" />
+    <Exec Condition="'$(LivePhotoProbe)' != ''" Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot; --probe-live &quot;$(LivePhotoProbe)&quot;" />
+    <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/receiver_speed_checks.py&quot; -v" />
+    <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/receiver_repair_checks.py&quot; &quot;$(TargetDir)checks/repair/send.json&quot; -v" />
+    <Exec Condition="'$(CheckFirewallRecovery)' == 'true'" Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)/FirewallRecoveryChecks.ps1&quot;" />
+  </Target>
 </Project>

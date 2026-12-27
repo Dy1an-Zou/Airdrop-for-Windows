@@ -41,7 +41,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='winawdl-clang-') as tmp:
             temp=Path(tmp);objects={}
-            common=[compiler,'-target','x86_64-pc-windows-msvc','-std=gnu11','-fms-extensions','-fms-runtime-lib=static','-D_CRT_SECURE_NO_WARNINGS','-DWIN32_LEAN_AND_MEAN=','-DNOMINMAX=']
+            common=[compiler,'-target','x86_64-pc-windows-msvc','-std=gnu11','-O2','-fno-strict-aliasing','-fms-extensions','-fms-runtime-lib=static','-D_CRT_SECURE_NO_WARNINGS','-DWIN32_LEAN_AND_MEAN=','-DNOMINMAX=']
             for p in includes:common+=['-isystem',p]
             def compile(p,compat=True,strict=False):
                 key=str(p.relative_to(repo));obj=temp/(key.replace('/','_').replace('\\','_')+'.obj')
@@ -58,10 +58,14 @@ def main():
             def link(name,objs):
                 target=out/(name+'.exe')
                 libs=[sdk/'Lib'/version/'um/x64'/name for name in ('iphlpapi.lib','bcrypt.lib','ws2_32.lib','advapi32.lib')]
-                run([compiler,'-target','x86_64-pc-windows-msvc','-fuse-ld=lld','-fms-runtime-lib=static',*objs,'-o',target,'-Xlinker','/subsystem:console',*libs],temp)
+                # Runtime integrity is pinned by the desktop build. Rebuilding
+                # unchanged sources must not change the digest just for the clock.
+                run([compiler,'-target','x86_64-pc-windows-msvc','-fuse-ld=lld','-fms-runtime-lib=static',*objs,'-o',target,'-Xlinker','/subsystem:console','-Xlinker','/Brepro',*libs],temp)
                 return target
             exe=link('awdld',[objects[p] for p in upstream+windows+host])
             run([exe,'-c','0'],temp,1) # Reject invalid channel before pipe/adapter access.
+            obj=compile(source/'tests/radio_client_test.c',True,True)
+            exe=link('radio_client_test',[obj]);run([exe],temp)
             tests={'host_frame':['host_frame'],'tcp_merge':['tcp_merge'],'frame_fixup':['frame_fixup'],'service_bridge':['service_bridge','frame_fixup'],'redact':['redact'],'posix_win':['posix_win']}
             for name,parts in tests.items():
                 test=source/'tests'/(name+'_test.c');obj=compile(test,False,True)

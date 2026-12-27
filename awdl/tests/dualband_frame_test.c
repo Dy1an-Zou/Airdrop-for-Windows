@@ -9,6 +9,8 @@
 #include "slot_policy.h"
 #include "frame_fixup.h"
 #include "dualband_baseline.h"
+#include "radiotap_iter.h"
+#include <errno.h>
 
 uint64_t dualband_test_clock_us(void) { return 1000000; }
 int __wrap_log_log(int level, const char *file, int line, const char *fmt, ...) {
@@ -105,7 +107,32 @@ static void run_case(enum awdl_action_type type) {
     malformed_unchanged(frame, fixed);
     awdl_peers_free(state.peers.peers);
 }
+/* The capture buffer can begin at any byte boundary. Verify both the
+ * offset to the first argument and advancement through extension words. */
+static void read_packed_headers(void) {
+    const uint8_t sample[17] = {
+        0, 0, 17, 0, 2, 0, 0, 0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0x10
+    };
+    uint8_t buf[sizeof(sample) + 4];
+    for (size_t offset = 0; offset < 4; ++offset) {
+        struct ieee80211_radiotap_iterator it;
+        uint8_t *p = buf + offset;
+        memcpy(p, sample, sizeof(sample));
+        struct ieee80211_radiotap_header *h = (void *)p;
+        int ok = !ieee80211_radiotap_iterator_init(&it, h, sizeof(sample), NULL);
+        expect(ok && !ieee80211_radiotap_iterator_next(&it) &&
+               it.this_arg_index == IEEE80211_RADIOTAP_FLAGS &&
+               it.this_arg == p + 16 && *it.this_arg == 0x10,
+               "packed header and two extension words preserve argument");
+        expect(ok && ieee80211_radiotap_iterator_next(&it) == -ENOENT &&
+               it._next_bitmap == p + 16, "bitmap cursor advances by words");
+        p[2] = 7;
+        expect(ieee80211_radiotap_iterator_init(&it, h, sizeof(sample), NULL) == -EINVAL,
+               "declared length must contain the fixed header");
+    }
+}
 int main(void) {
+    read_packed_headers();
     run_case(AWDL_ACTION_PSF);
     run_case(AWDL_ACTION_MIF);
     printf("%d checks, %d failures\n", checks, failures);

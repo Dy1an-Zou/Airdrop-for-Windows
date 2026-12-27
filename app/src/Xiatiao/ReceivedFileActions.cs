@@ -10,36 +10,83 @@ internal static class ReceivedFileActions
     internal static string RegularFile(string path)
     {
         var full = Path.GetFullPath(path);
-        var attributes = File.GetAttributes(full);
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(full); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        { throw new FileNotFoundException("文件已被移动或删除，历史记录仍保留。", full, e); }
         if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             throw new IOException("请选择普通文件；文件夹与链接不会被操作。");
         return full;
     }
 
-    // Complete the copy before exposing its final name, and never overwrite an existing file.
-    internal static string CopyTo(string source, string destinationFolder)
+    [DllImport("kernel32.dll", EntryPoint = "GetVolumeInformationByHandleW", ExactSpelling = true, SetLastError = true)]
+    private static extern bool VolumeInfo(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        IntPtr name, uint nameSize, IntPtr serial, IntPtr maxComponentLength, out uint flags, IntPtr fileSystem, uint fileSystemSize);
+
+    private static void CopyZone(string source, FileStream target)
     {
-        source = RegularFile(source);
+        const string zone = ":Zone.Identifier";
+        const uint namedStreams = 0x40000;
+        if (!VolumeInfo(target.SafeFileHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, out var flags, IntPtr.Zero, 0))
+            throw new IOException("无法核实目标文件系统是否支持下载来源标记。");
+        if ((flags & namedStreams) == 0) return;
+        FileStream mark;
+        try { mark = File.OpenRead(source + zone); }
+        catch (FileNotFoundException) { return; }
+        using (mark)
+        using (var copy = new FileStream(target.Name + zone, FileMode.Create, FileAccess.Write, FileShare.None))
+            mark.CopyTo(copy);
+    }
+
+    internal static string CopyTo(ReceivedItem item, string destinationFolder) =>
+        CopyOriginals([item], destinationFolder, null);
+
+    internal static void CopyLivePhoto(ReceivedItem still, string destination, Action copied) =>
+        CopyOriginals([still, still.LiveVideo ?? throw new IOException(FileIdentity.Changed)], destination, copied);
+
+    // Lock and stage both originals before publishing either. An unrelated
+    // collision on one extension reserves that suffix for the entire pair.
+    private static string CopyOriginals(ReceivedItem[] items, string destinationFolder, Action? copied)
+    {
         var folder = Path.GetFullPath(destinationFolder);
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("目标文件夹不存在。");
-        var temporary = Path.Combine(folder, ".airdrop-copy-" + Guid.NewGuid().ToString("N") + ".tmp");
+        var inputs = new List<FileStream>();
+        var staged = new List<string>();
         try
         {
-            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            foreach (var item in items) inputs.Add(FileIdentity.Open(item.FullPath, item.Identity));
+            foreach (var input in inputs)
+            {
+                var temporary = Path.Combine(folder, ".airdrop-copy-" + Guid.NewGuid().ToString("N") + ".tmp");
+                using var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                staged.Add(temporary);
                 input.CopyTo(output);
-            var stem = Path.GetFileNameWithoutExtension(source);
-            var extension = Path.GetExtension(source);
+                CopyZone(input.Name, output);
+            }
             for (var number = 0; number < 10000; number++)
             {
-                var name = number == 0 ? Path.GetFileName(source) : $"{stem} ({number}){extension}";
-                var destination = Path.Combine(folder, name);
-                try { File.Move(temporary, destination, false); return destination; }
-                catch (IOException) when (File.Exists(destination) || Directory.Exists(destination)) { }
+                var paths = inputs.Select(f => Path.Combine(folder, number == 0 ? Path.GetFileName(f.Name)
+                    : $"{Path.GetFileNameWithoutExtension(f.Name)} ({number}){Path.GetExtension(f.Name)}")).ToArray();
+                if (paths.Any(Path.Exists)) continue;
+                try
+                {
+                    for (int i = 0; i < staged.Count; ++i)
+                    {
+                        File.Move(staged[i], paths[i], false);
+                        staged[i] = "";
+                        copied?.Invoke();
+                    }
+                    return paths[0];
+                }
+                catch (IOException) when (staged[0].Length > 0 && Path.Exists(paths[0])) { }
             }
             throw new IOException("目标文件夹有过多同名文件，请选择其他文件夹。");
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally
+        {
+            foreach (var input in inputs) input.Dispose();
+            foreach (var file in staged) if (file.Length != 0) File.Delete(file);
+        }
     }
 }
 
@@ -48,9 +95,9 @@ public static class RecycleFiles
 {
     private const uint RecycleOnlyFlags = 0x00080000 | 0x00100000 | 0x00000400 | 0x00000004 | 0x00000010;
 
-    internal static void Move(string path, IntPtr owner)
+    internal static void Move(ReceivedItem record, IntPtr owner)
     {
-        path = ReceivedFileActions.RegularFile(path);
+        var path = FileIdentity.VerifiedPath(record);
         var root = Path.GetPathRoot(path);
         if (string.IsNullOrEmpty(root) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
             new DriveInfo(root).DriveType != DriveType.Fixed)
@@ -59,7 +106,7 @@ public static class RecycleFiles
         var operationType = Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09"), true)!;
         var operation = (IFileOperation)Activator.CreateInstance(operationType)!;
         IntPtr item = IntPtr.Zero;
-        var sink = new RecycleSink();
+        var sink = new RecycleSink { Record = record };
         try
         {
             var itemId = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
@@ -68,6 +115,7 @@ public static class RecycleFiles
             Marshal.ThrowExceptionForHR(operation.SetOwnerWindow(owner));
             Marshal.ThrowExceptionForHR(operation.DeleteItem(item, sink));
             var result = operation.PerformOperations();
+            if (sink.IdentityRejected) throw new IOException(FileIdentity.Changed);
             if (sink.PermanentDeleteBlocked)
                 throw new IOException("Windows 无法将这个文件放入回收站，已取消删除并保留文件。");
             Marshal.ThrowExceptionForHR(result);
@@ -135,11 +183,22 @@ public static class RecycleFiles
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public sealed class RecycleSink : IRecycleSink
     {
+        internal ReceivedItem? Record { get; init; }
+        internal bool IdentityRejected { get; private set; }
         public bool PermanentDeleteBlocked { get; private set; }
         public bool Recycled { get; private set; }
         public int PreDeleteItem(uint flags, IntPtr item)
         {
-            if ((flags & 0x80) != 0) return 0; // TSF_DELETE_RECYCLE_IF_POSSIBLE
+            if ((flags & 0x80) != 0) // TSF_DELETE_RECYCLE_IF_POSSIBLE
+            {
+                try
+                {
+                    if (Record is null) throw new IOException();
+                    using var verified = FileIdentity.Open(Record.FullPath, Record.Identity, allowDelete: true);
+                    return 0;
+                }
+                catch { IdentityRejected = true; return unchecked((int)0x80004004); }
+            }
             PermanentDeleteBlocked = true;
             return unchecked((int)0x80004004); // E_ABORT, before a non-recycling delete.
         }

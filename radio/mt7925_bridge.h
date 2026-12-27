@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include "mt7925_codec.h"
 #include "pipe_server.h"
 #include "frame_capture.h"
@@ -18,6 +19,11 @@ public:
 };
 inline bool stop_file_present(const std::filesystem::path& path) {
   return !path.empty() && std::filesystem::exists(path);
+}
+inline void validate_auto_channel(const Config& c,bool fixed) {
+  if(fixed || c.country[0]!='C' || c.country[1]!='N' || c.environment!=1 ||
+     c.primary!=6 || c.center!=6 || c.width!=20 || c.power!=44)
+    throw std::runtime_error("automatic channels require CN indoor, channel 6, 20 MHz, power-half-dbm 44 and no fixed channel");
 }
 // std::this_thread::sleep_for(1 ms) can last a whole scheduler tick (~15.6 ms)
 // on Windows, so every momentarily full TX ring stalled sending that long.
@@ -38,7 +44,8 @@ template<class Driver> class Bridge {
   Driver& driver_;
   std::mutex io_, policy_;
   uint32_t primary_;
-  bool fixed_channel_;
+  bool fixed_channel_,auto_channel_;
+  uint32_t tune_sequence_=0;
   std::array<uint8_t,6> source_{}, bssid_{};
   bool identity_=false;
   std::function<bool()> stopping_;
@@ -64,11 +71,37 @@ template<class Driver> class Bridge {
       backpressure_pause();
     }
   }
+  radio_link_tune tune(std::span<const uint8_t> p) {
+    static_assert(sizeof(radio_link_tune)==8);
+    radio_link_tune request{};
+    std::memcpy(&request,p.data(),sizeof(request));
+    const uint32_t ch=request.requested;
+    if(!auto_channel_ || fixed_channel_ || !request.sequence || request.sequence!=tune_sequence_+1 ||
+       (ch!=6 && ch!=149) || request.current!=primary_ || request.width_mhz!=20 || request.status)
+      throw std::runtime_error("invalid automatic channel request");
+    if(stopping_())throw StopRequested();
+    // Never wait out an in-flight transmission just to switch. The driver
+    // reports the current channel even on MT_PENDING or MT_INVALID.
+    auto r=ch==primary_ ? call(Status) : call(Channel,channel_request(ch,ch,20));
+    healthy(r);
+    const bool stayed=r.result==-3 || r.result==-1;
+    const uint32_t expected=stayed ? primary_ : ch;
+    if((r.result && !stayed) || r.primary!=expected || r.center!=expected || r.width!=20)
+      throw std::runtime_error("automatic channel state unconfirmed");
+    tune_sequence_=request.sequence;
+    primary_=r.primary;
+    request.current=uint8_t(r.primary);
+    request.status=uint8_t(stayed);
+    return request;
+  }
 public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
-         FrameCapture* capture=nullptr):
-    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),stopping_(std::move(stopping)),budget_(budget),capture_(capture){}
+         FrameCapture* capture=nullptr,bool auto_channel=false):
+    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),auto_channel_(auto_channel),
+    stopping_(std::move(stopping)),budget_(budget),capture_(capture){
+    if(auto_channel && (primary!=6 || fixed_channel))throw std::runtime_error("invalid automatic radio mode");
+  }
   Reply start(const Bytes& request) {
     auto r=call(Start,request);healthy(r);
     if(r.result || r.primary!=primary_ || r.center!=primary_ || r.width!=20)
@@ -82,12 +115,14 @@ public:
     if(h.reserved || h.length>RADIO_LINK_MAX_PAYLOAD ||
        !((h.type==RADIO_LINK_TX && h.length>=32) ||
          (h.type==RADIO_LINK_SET_CHANNEL && h.length==1) ||
+         (h.type==RADIO_LINK_TUNE && h.length==sizeof(radio_link_tune)) ||
          ((h.type==RADIO_LINK_SET_BSSID_FILTER || h.type==RADIO_LINK_SET_ADDRESS) && h.length==6)))
       throw std::runtime_error("invalid radio-link command envelope");
     return h.length;
   }
-  void command(const radio_link_header& h,std::span<const uint8_t> p) {
+  radio_link_tune command(const radio_link_header& h,std::span<const uint8_t> p) {
     if(length(h)!=p.size())throw std::runtime_error("short radio-link command");
+    if(h.type==RADIO_LINK_TUNE)return tune(p);
     if(h.type==RADIO_LINK_SET_ADDRESS) {
       retry(Address,address_request(p),-3);
       std::lock_guard lock(policy_);std::copy(p.begin(),p.end(),source_.begin());identity_=true;
@@ -99,6 +134,10 @@ public:
       const uint32_t ch=p[0];
       if(!ch || ch>165)throw std::runtime_error("invalid channel");
       if(fixed_channel_ && ch!=primary_)throw std::runtime_error("trial channel is fixed; channel change refused");
+      if(auto_channel_) {
+        if(ch!=primary_)throw std::runtime_error("automatic mode requires an acknowledged channel change");
+        return {}; // OWL can repeat the initial channel during setup.
+      }
       auto r=retry(Channel,channel_request(ch,ch,20),-3);
       if(r.primary!=ch || r.center!=ch || r.width!=20)throw std::runtime_error("channel was not applied");
       primary_=ch;
@@ -113,6 +152,7 @@ public:
       if(r.primary!=primary_ || r.token>=256)throw std::runtime_error("invalid TX acceptance");
       if(capture_)capture_->transmitted(p);
     }
+    return {};
   }
   Bytes poll(bool* consumed_record=nullptr) {
     ++rx_.poll_calls;
@@ -143,7 +183,9 @@ public:
     if(capture_ && std::any_of(bssid_.begin(),bssid_.end(),[](auto b){return b!=0;})) {
       ++rx_.capture_submitted;capture_->radiotap_frame(p);
     }
-    Bytes result(p.begin(),p.end());++rx_.normal_returns;++rx_.returned_frames;return result;
+    // Retain ownership of the validated frame after dropping the RX prefix.
+    r.record.erase(r.record.begin(),r.record.begin()+8);
+    ++rx_.normal_returns;++rx_.returned_frames;return std::move(r.record);
   }
 };
 
@@ -204,6 +246,7 @@ template<class Session> void serve(PipeServer& pipe,Session& session,uint8_t pri
   });
   std::exception_ptr reader_error;
   try {
+    std::array<uint8_t,RADIO_LINK_MAX_PAYLOAD> command_bytes{};
     while(!stopped) {
       if(!pipe.wait_for_client()) {if(!stopped)throw std::runtime_error("pipe accept failed");break;}
       bool hello=false,active=false;
@@ -216,13 +259,17 @@ template<class Session> void serve(PipeServer& pipe,Session& session,uint8_t pri
         radio_link_header h{};
         if(!pipe.read_exact(&h,sizeof(h)))break;
         active=true;
-        Bytes p(Session::length(h));
+        auto p=std::span<uint8_t>(command_bytes).first(Session::length(h));
         if(!pipe.read_exact(p.data(),static_cast<DWORD>(p.size()))) {
           if(stopped)throw StopRequested();
           throw std::runtime_error("truncated client command");
         }
-        session.command(h,p);
-        std::lock_guard lock(route);deliver=true;
+        const auto ack=session.command(h,p);
+        std::lock_guard lock(route);
+        if(h.type==RADIO_LINK_TUNE &&
+           !pipe.send(RADIO_LINK_TUNE_ACK,{reinterpret_cast<const uint8_t*>(&ack),sizeof(ack)},500))
+          throw std::runtime_error("automatic channel acknowledgement failed");
+        deliver=true;
       }
       {std::lock_guard lock(route);deliver=false;pipe.drop_client();}
       if(active)break;

@@ -49,6 +49,10 @@ UNIFORM_TYPES = {
     '.txt': 'public.plain-text', '.zip': 'public.zip-archive',
 }
 DEFAULT_UNIFORM_TYPE = 'public.data'
+# Only already-compressed formats are candidates for stored DVZip blocks.
+# The encoder also checks each block, including within a mislabeled file.
+PACKED_MEDIA = frozenset(('.jpg', '.jpeg', '.png', '.heic', '.gif', '.mov', '.mp4',
+                          '.m4v', '.mp3'))
 BEACON_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              'airdrop-beacon.ps1')
 BEACON_READY = 'advertising'
@@ -84,6 +88,30 @@ class Outgoing(NamedTuple):
     name: str
     size: int
     mtime: float
+    identity: str | None = None
+
+
+FileChanged = transfer.FileChanged
+file_identity = transfer.file_identity
+
+
+def _open_for_upload(path):
+    """Deny writes and replacement throughout the read, even if the UI exits."""
+    if os.name != 'nt':
+        return open(path, 'rb')
+    import ctypes
+    import msvcrt
+    kernel = transfer.windows_file_api()
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = kernel.CreateFileW(path, 0x80000000, 1, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        raise
+    return os.fdopen(fd, 'rb')
 
 
 class Connection(http.client.HTTPConnection):
@@ -173,8 +201,7 @@ class Beacon:
             logging.info('Bluetooth beacon on')
         else:
             self._close()
-            logging.warning('no Bluetooth beacon (%s): a receiver shows up only while '
-                            'its own share sheet is open', said or 'no answer')
+            logging.warning('Bluetooth beacon unavailable')
         return self
 
     def __exit__(self, *_):
@@ -253,18 +280,26 @@ class Unsendable(SystemExit):
         self.kind = kind
 
 
-def outgoing(paths):
+def outgoing(paths, identities=None):
     """The files to send, refusing what an archive cannot hold apart."""
     if not isinstance(paths, list) or not paths or len(paths) > MAX_FILES:
         raise Unsendable('invalid_files', 'choose between 1 and 1000 files')
+    if identities is not None and (not isinstance(identities, list) or len(identities) != len(paths)):
+        raise Unsendable('changed', 'missing identities')
     files = []
-    for path in paths:
+    for index, path in enumerate(paths):
         if not isinstance(path, str) or not path or '\0' in path:
             raise Unsendable('invalid_files', 'each file must have a valid path')
         if not os.path.isfile(path):
             raise Unsendable('not_a_file', f'{path} is not a file')
-        status = os.stat(path)
-        files.append(Outgoing(path, os.path.basename(path), status.st_size, status.st_mtime))
+        with open(path, 'rb') as source:
+            status = os.fstat(source.fileno())
+            if status.st_size > cpio.MAX_PORTABLE_BYTES:
+                raise Unsendable('too_large', 'single file exceeds archive limit')
+            stamp = file_identity(source)
+            if identities is not None and stamp != identities[index]:
+                raise Unsendable('changed', 'file has changed since selection')
+        files.append(Outgoing(path, os.path.basename(path), status.st_size, status.st_mtime, stamp))
     names = [file.name.lower() for file in files]
     if len(set(names)) != len(names):
         raise Unsendable('same_name', 'two of the files have the same name')
@@ -388,8 +423,10 @@ def ask_body(sender_name, files, transfer_id):
     }
 
 
-def _blocks(path):
-    with open(path, 'rb') as source:
+def _blocks(file):
+    with _open_for_upload(file.path) as source:
+        if file_identity(source) != file.identity:
+            raise FileChanged('file changed before upload')
         while block := source.read(IO_BLOCK_BYTES):
             yield block
 
@@ -398,7 +435,7 @@ def _members(files):
     # An iPhone's archive starts with the folder its files are named in.
     yield '.', cpio.DIRECTORY_MODE, 0, time.time(), ()
     for file in files:
-        yield f'./{file.name}', cpio.FILE_MODE, file.size, file.mtime, _blocks(file.path)
+        yield f'./{file.name}', cpio.FILE_MODE, file.size, file.mtime, _blocks(file)
 
 
 def _archive(files, progress):
@@ -410,7 +447,9 @@ def _archive(files, progress):
 
 def archive_body(files, progress):
     """The upload: the cpio archive of the files, in DVZip blocks."""
-    return transfer.encode_dvzip(_archive(files, progress))
+    media = isinstance(files, (list, tuple)) and all(
+        os.path.splitext(file.name)[1].lower() in PACKED_MEDIA for file in files)
+    return transfer.encode_dvzip(_archive(files, progress), media=media)
 
 
 def archive_bytes(files):

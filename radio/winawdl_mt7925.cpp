@@ -20,7 +20,8 @@ int wmain(int argc,wchar_t** argv) {
   if(argc==1 || (argc==2 && std::wstring(argv[1])==L"--help")) {
     std::cout<<"MT7925 native radio-link v3 backend (experimental)\n"
       "--run --firmware DIR --country XX --channel N --power-half-dbm N\n"
-      "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel (bounded trial). Legacy OFDM, 20 MHz.\n"
+      "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel or --auto-channel. Legacy OFDM, 20 MHz.\n"
+      "--auto-channel requires CN indoor, channel 6 and power-half-dbm 44. Only 6 and 149 are permitted.\n"
       "--stop-file PATH permits the trial supervisor to request a graceful STOP.\n"
       "--capture PATH records filtered frame headers (32 MiB maximum); TX is local acceptance only.\n"
       "--run starts firmware/monitor and allows client RF transmission. Never installs or elevates.\n"
@@ -30,11 +31,12 @@ int wmain(int argc,wchar_t** argv) {
   try {
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};
     std::filesystem::path folder,stop_file,capture_file;bool run=false,country=false,channel=false,power=false,env=false;
-    int seconds=0;bool fixed_channel=false;
+    int seconds=0;bool fixed_channel=false,auto_channel=false;
     for(int i=1;i<argc;++i) {
       const std::wstring key=argv[i];
       if(key==L"--run" && !run){run=true;continue;}
       if(key==L"--fixed-channel" && !fixed_channel){fixed_channel=true;continue;}
+      if(key==L"--auto-channel" && !auto_channel){auto_channel=true;continue;}
       if(i+1>=argc)throw std::runtime_error("missing argument value");
       const std::wstring value=argv[++i];
       if(key==L"--firmware" && folder.empty())folder=value;
@@ -52,6 +54,7 @@ int wmain(int argc,wchar_t** argv) {
       else throw std::runtime_error("unknown or duplicate option");
     }
     if(!run || folder.empty() || !country || !channel || !power)throw std::runtime_error("explicit --run and required configuration missing");
+    if(auto_channel)mt7925::validate_auto_channel(c,fixed_channel);
     if(!stop_file.empty() && (!stop_file.is_absolute() || !seconds || mt7925::stop_file_present(stop_file)))
       throw std::runtime_error("stop file requires an absent absolute path and a bounded runtime");
     std::unique_ptr<FrameCapture> capture;
@@ -72,10 +75,13 @@ int wmain(int argc,wchar_t** argv) {
     if(!pipe.valid())throw std::runtime_error("radio pipe unavailable (another backend may be running)");
     if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
     mt7925::Device driver;
-    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get());
+    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),auto_channel);
     std::exception_ptr failure;
     try {
       session.start(request);
+      // START is synchronous. The command, including the verified firmware,
+      // is never reused by this generation, even during STOP.
+      mt7925::Bytes{}.swap(request);
       std::cout<<"Local radio initialized; waiting for AWDL client. Hardware peer ACK/transfer unverified."<<std::endl;
       std::cerr<<"SET_ADDRESS waits for firmware OMAC update before accepting the client's source.\n";
       mt7925::serve(pipe,session,uint8_t(c.primary),stop_requested);

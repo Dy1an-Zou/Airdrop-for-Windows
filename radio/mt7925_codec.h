@@ -61,10 +61,10 @@ inline Bytes start_request(std::span<const uint8_t> bundle,const Config& c) {
      c.environment>2 || c.fcs>1 || c.power < -127 || c.power>126 ||
      !c.primary || c.primary>165 || !c.center || c.center>165 || (c.width!=20 && c.width!=40 && c.width!=80))
     throw std::runtime_error("invalid radio configuration");
-  Bytes p(40+bundle.size());put32(p,0,1);put32(p,4,uint32_t(bundle.size()));
+  Bytes p;p.reserve(40+bundle.size());p.resize(40);put32(p,0,1);put32(p,4,uint32_t(bundle.size()));
   p[8]=c.country[0];p[9]=c.country[1];put32(p,12,c.environment);put32(p,16,c.primary);
   put32(p,20,c.center);put32(p,24,c.width);put32(p,28,c.fcs);put32(p,32,uint32_t(c.power));
-  std::copy(bundle.begin(),bundle.end(),p.begin()+40);return p;
+  p.insert(p.end(),bundle.begin(),bundle.end());return p;
 }
 inline Bytes channel_request(uint32_t primary,uint32_t center,uint32_t width) {
   Bytes p(16);put32(p,0,1);put32(p,4,primary);put32(p,8,center);put32(p,12,width);return p;

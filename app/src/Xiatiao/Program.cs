@@ -34,17 +34,28 @@ internal static class Program
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         var smoke = args.Contains("--tray-check");
         using var model = new AppController(preview: smoke);
-        var window = new XiatiaoWindow(model);
-        window.Width = Math.Min(window.Width, SystemParameters.WorkArea.Width);
-        window.Height = Math.Min(window.Height, SystemParameters.WorkArea.Height);
-        window.MinHeight = Math.Min(window.MinHeight, SystemParameters.WorkArea.Height);
-        window.MinWidth = Math.Min(window.MinWidth, SystemParameters.WorkArea.Width);
-        app.MainWindow = window;
+        // A tray-only session can run for days without needing a visual tree.
+        XiatiaoWindow? main = null;
+        var closing = false;
+        XiatiaoWindow GetWindow()
+        {
+            if (main is not null) return main;
+            var window = new XiatiaoWindow(model);
+            var area = SystemParameters.WorkArea;
+            window.MinHeight = Math.Min(window.MinHeight, area.Height);
+            window.MinWidth = Math.Min(window.MinWidth, area.Width);
+            window.Width = Math.Min(window.Width, area.Width);
+            window.Height = Math.Min(window.Height, area.Height);
+            window.Closing += (_, e) => { if (!closing) { e.Cancel = true; window.Hide(); } };
+            app.MainWindow = main = window;
+            return window;
+        }
         using var icon = new System.Drawing.Icon(Path.Combine(AppContext.BaseDirectory, "assets", "xiatiao-airdrop.ico"));
         using var tray = new Forms.NotifyIcon { Icon = icon, Text = "Airdrop for Windows", Visible = true };
-        var closing = false;
         void Show()
         {
+            if (closing) return;
+            var window = GetWindow();
             window.Show();
             if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
             if (!window.Activate() && !window.Topmost)
@@ -65,14 +76,14 @@ internal static class Program
         {
             if (closing) return;
             Show();
-            window.FileList.ScrollIntoView(model.Files[0]);
+            GetWindow().FileList.ScrollIntoView(model.Files[0]);
         };
         var menu = new Forms.ContextMenuStrip();
         var open = menu.Items.Add(L.T("打开 Airdrop for Windows"), null, (_, _) => Show());
         var toggle = new Forms.ToolStripMenuItem(L.T("开启 AirDrop"));
         toggle.Click += (_, _) => model.IsEnabled = !model.IsEnabled; menu.Items.Add(toggle);
         var folder = menu.Items.Add(L.T("打开储存位置"), null, (_, _) => model.OpenFolderCommand.Execute(null));
-        var about = menu.Items.Add(L.T("关于 Airdrop for Windows"), null, (_, _) => window.ShowAbout());
+        var about = menu.Items.Add(L.T("关于 Airdrop for Windows"), null, (_, _) => GetWindow().ShowAbout());
         menu.Items.Add(new Forms.ToolStripSeparator());
         var quit = new Forms.ToolStripMenuItem(L.T("退出")); menu.Items.Add(quit);
         void UpdateTrayLanguage(object? sender = null, EventArgs? args = null)
@@ -108,7 +119,6 @@ internal static class Program
             if (e.PropertyName is nameof(model.IsEnabled) or nameof(model.IsBusy)) { toggle.Text = L.T(model.IsEnabled ? "关闭 AirDrop" : "开启 AirDrop"); toggle.Enabled = model.IsEnabled || !model.IsBusy; }
             if (e.PropertyName == nameof(model.StatusText)) tray.Text = ("Airdrop for Windows · " + model.StatusText)[..Math.Min(63, "Airdrop for Windows · ".Length + model.StatusText.Length)];
         };
-        window.Closing += (_, e) => { if (!closing) { e.Cancel = true; window.Hide(); } };
         app.SessionEnding += (_, _) => model.Dispose();
         var registered = ThreadPool.RegisterWaitForSingleObject(wake, (_, _) => app.Dispatcher.BeginInvoke((Action)Show), null, -1, false);
         var stopRegistered = ThreadPool.RegisterWaitForSingleObject(stop, (_, _) => app.Dispatcher.BeginInvoke((Action)Exit), null, -1, false);
@@ -127,7 +137,7 @@ internal static class Program
                 {
                     checkTimer.Stop();
                     var index = Array.IndexOf(args, "--tray-check");
-                    if (index + 1 < args.Length) Store.Write(Path.Combine(args[index + 1], "tray-check.json"), new { hiddenWindow = !window.IsVisible, trayConfigured = tray.Visible, iconLoaded = icon.Width > 0, radioStarted = false, processId = Environment.ProcessId });
+                    if (index + 1 < args.Length) Store.Write(Path.Combine(args[index + 1], "tray-check.json"), new { hiddenWindow = main?.IsVisible != true, createdWindow = main is not null, trayConfigured = tray.Visible, iconLoaded = icon.Width > 0, radioStarted = false, processId = Environment.ProcessId });
                     Exit();
                 };
                 checkTimer.Start();

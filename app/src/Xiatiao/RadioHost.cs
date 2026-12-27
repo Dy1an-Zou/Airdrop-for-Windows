@@ -86,9 +86,9 @@ public static class RadioHost
         using var disconnected = new CancellationTokenSource();
         using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, true) { AutoFlush = true, NewLine = "\n" };
         using var writerGate = new SemaphoreSlim(1, 1);
-        async Task Say(string state, string detail)
+        async Task Say(string state, string detail, int port)
         {
-            var frame = EncodeState(state, detail, out var shortened);
+            var frame = EncodeState(state, detail, out var shortened, port);
             if (state == "error" || shortened) diagnostics.Record(detail, shortened);
             if (disconnected.IsCancellationRequested) return;
             try
@@ -197,22 +197,24 @@ public static class RadioHost
         return RadioProtocol.ParseCommand(line);
     }
 
-    internal static string EncodeState(string state, string detail, out bool shortened)
+    internal static string EncodeState(string state, string detail, out bool shortened, int port = ReceiverPorts.Preferred)
     {
-        var frame = JsonSerializer.Serialize(new { state, detail });
+        string Pack(string detail) => state == "on" ? JsonSerializer.Serialize(new { state, detail, port })
+            : JsonSerializer.Serialize(new { state, detail });
+        var frame = Pack(detail);
         shortened = frame.Length > 8192;
         if (!shortened) return frame;
         // System.Text.Json can escape each UTF-16 code unit to six ASCII characters.
         var count = Math.Min(1300, detail.Length);
         if (count > 0 && char.IsHighSurrogate(detail[count - 1])) count--;
-        return JsonSerializer.Serialize(new { state, detail = detail[..count] + "…（详细信息见无线助手诊断日志）" });
+        return Pack(detail[..count] + "…（详细信息见无线助手诊断日志）");
     }
 
     internal static async Task VerifyDeviceAsync()
     {
         if (Backend.IsRealtek) { await VerifyRealtekAsync(); return; }
         var json = await SystemCommand.PowerShellAsync(
-            "$matches=@(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object {" +
+            "$matches=@(Get-PnpDevice -PresentOnly -InstanceId '" + SupportedHardware + "\\*' -ErrorAction Stop | Where-Object {" +
             "$_.InstanceId.StartsWith('" + SupportedHardware + "\\',[StringComparison]::OrdinalIgnoreCase)});" +
             "if($matches.Count -ne 1){throw 'Exactly one supported dedicated MT7925 adapter is required.'};$d=$matches[0];" +
             "$s=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Service).Data;" +
@@ -248,7 +250,7 @@ public static class RadioHost
             "if(-not (Test-Path -LiteralPath (Join-Path $system $dll))){throw 'RTL8852CE requires Microsoft Visual C++ 2015-2022 x64 Redistributable'}};" +
             "$priv=& (Join-Path $system 'whoami.exe') /priv /fo csv /nh;" +
             "if($LASTEXITCODE -ne 0 -or -not ($priv -match 'SeLockMemoryPrivilege')){throw 'RTL8852CE requires Lock pages in memory for this account; sign out and sign in after granting it'};" +
-            "$matches=@(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object {" +
+            "$matches=@(Get-PnpDevice -PresentOnly -InstanceId '" + RadioBackend.Realtek.Hardware + "*' -ErrorAction Stop | Where-Object {" +
             "$_.InstanceId -match '^PCI\\\\VEN_10EC&DEV_C852(?:&|\\\\)'});" +
             "if($matches.Count -ne 1){throw '需要且仅支持一块专用 RTL8852CE 网卡。'};$d=$matches[0];" +
             "$s=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_Service).Data;" +
@@ -310,6 +312,71 @@ public static class RadioHost
                 Refuses(() => ProtectedFiles.MemberPath(@"C:\\Program Files\\XiatiaoAirDrop", path));
             Expect(ProtectedFiles.MemberPath(@"C:\Program Files\XiatiaoAirDrop", "runtime/awdld.exe") == @"C:\Program Files\XiatiaoAirDrop\runtime\awdld.exe");
             var clean = new RadioStatus(0, 0, 0, 0, 1, 1, 1, 1);
+            var signals = new DaemonSignals("host interface awdl0, index ", true);
+            var alive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var readyWait = signals.WaitForReadyAsync("awdl", alive.Task, TimeSpan.FromSeconds(2), CancellationToken.None);
+            var initial = signals.WhenChannelChanges(0);
+            signals.Record("06:45:58 INFO : peer auto channel confirmed 149");
+            signals.Record("06:45:58 INFO : auto channel confirmed 44");
+            Expect(!readyWait.IsCompleted && !initial.IsCompleted && !signals.Stopped);
+            signals.Record("06:45:58 INFO : auto channel confirmed 6");
+            Expect(initial.IsCompletedSuccessfully && signals.Channel == 6 && !signals.Ready);
+            var nextChannel = signals.WhenChannelChanges(6);
+            signals.Record("06:45:58 INFO : auto channel confirmed 6");
+            Expect(!nextChannel.IsCompleted);
+            signals.Record("06:45:58 INFO : host interface awdl0, index 123");
+            readyWait.GetAwaiter().GetResult();
+            Expect(signals.Ready && !signals.Stopped);
+            signals.Record("06:45:58 INFO : auto channel confirmed 149");
+            Expect(nextChannel.IsCompletedSuccessfully && signals.WhenChannelChanges(6).IsCompletedSuccessfully);
+            Expect(signals.Channel == 149 && !signals.WhenChannelChanges(149).IsCompleted);
+            signals.Record(RadioHost.StopMarker);
+            Expect(signals.Stopped);
+            // Early exit must win even when stdout already contained a ready marker.
+            Refuses(() => signals.WaitForReadyAsync("awdl", Task.CompletedTask, TimeSpan.FromSeconds(1), CancellationToken.None).GetAwaiter().GetResult());
+            var radio = new DaemonSignals(RadioBackend.MediaTek.ReadyMarker, false);
+            radio.Record("06:45:58 INFO : auto channel confirmed 149");
+            Expect(radio.Channel == 0 && !radio.Ready);
+            var timedOut = false;
+            try { radio.WaitForReadyAsync("radio", alive.Task, TimeSpan.Zero, CancellationToken.None).GetAwaiter().GetResult(); }
+            catch (TimeoutException) { timedOut = true; }
+            Expect(timedOut);
+            using var cancel = new CancellationTokenSource();
+            var pending = radio.WaitForReadyAsync("radio", alive.Task, TimeSpan.FromSeconds(5), cancel.Token);
+            cancel.Cancel();
+            try { pending.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+            Expect(pending.IsCanceled);
+            radio.Record(RadioBackend.MediaTek.ReadyMarker);
+            radio.WaitForReadyAsync("radio", alive.Task, TimeSpan.Zero, CancellationToken.None).GetAwaiter().GetResult();
+            Expect(radio.Ready && !radio.Stopped);
+            alive.SetResult();
+
+            // Exercise the same Windows PowerShell stdin/stdout transport without loading NetSecurity.
+            var approved = new List<string>();
+            var acknowledged = false;
+            var reply = SystemCommand.PowerShellAsync(
+                "foreach($p in @('TCP','UDP')){[Console]::Out.WriteLine($p);if([Console]::ReadLine() -cne 'continue'){throw 'denied'}};" +
+                "@{configured=18771}|ConvertTo-Json -Compress", async (from, to) =>
+                {
+                    acknowledged = await FirewallRecovery.AuthorizeRulesAsync(from, to, p => { approved.Add(p); return Task.CompletedTask; });
+                }).GetAwaiter().GetResult();
+            Expect(acknowledged && approved.SequenceEqual(new[] { "TCP", "UDP" }));
+            Expect(JsonSerializer.Deserialize<JsonElement>(reply).GetProperty("configured").GetInt32() == 18771);
+            foreach (var wrong in new[] { "UDP\nTCP\n", "bad\n", "TCP\nTCP\n" })
+            {
+                using var from = new StreamReader(new MemoryStream(Encoding.UTF8.GetBytes(wrong)));
+                using var to = new StreamWriter(Stream.Null);
+                Refuses(() => FirewallRecovery.AuthorizeRulesAsync(from, to, _ => Task.CompletedTask).GetAwaiter().GetResult());
+            }
+            using (var from = new StreamReader(new MemoryStream("TCP\nUDP\n"u8.ToArray())))
+            using (var sent = new MemoryStream())
+            using (var to = new StreamWriter(sent, new UTF8Encoding(false)))
+            {
+                var revoked = false;
+                try { FirewallRecovery.AuthorizeRulesAsync(from, to, p => p == "TCP" ? Task.CompletedTask : Task.FromCanceled(cancel.Token)).GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) { revoked = true; }
+                Expect(revoked && Encoding.UTF8.GetString(sent.ToArray()) == "continue" + Environment.NewLine);
+            }
             Expect(clean.IsStopped && !clean.IsFresh);
             Expect(new RadioStatus(0, 0, 0, 0, 0, 0, 0, 0).IsFresh);
             foreach (var bad in new[] { clean with { Error = 1 }, clean with { StopError = 1 }, clean with { Ready = 1 },
@@ -532,19 +599,21 @@ internal static class StopDecision
         processes && marker && driver && adapters && rules;
 }
 
-internal sealed class RadioSession(Func<string, string, Task> say, Action<string> recordError) : IDisposable
+internal sealed class RadioSession(Func<string, string, int, Task> sendState, Action<string> recordError) : IDisposable
 {
+    private bool _fixedFallback;
+    private int _receiverPort = ReceiverPorts.Preferred;
+    private Task SayAsync(string state, string detail) => sendState(state, detail, _receiverPort);
     private readonly SemaphoreSlim _gate = new(1, 1);
     private CancellationTokenSource? _starting;
     private DaemonProcess? _radio, _awdl;
     private SafeFileHandle? _job;
-    private readonly List<string> _ownedRules = [];
+    private bool _rulesMayExist;
     private string? _sessionFolder;
     private bool _running;
     private bool _launchAttempted;
     private bool _verifiedOff;
     public bool Faulted { get; private set; }
-    private static readonly string[] Rules = ["XiatiaoAirDrop-TCP", "XiatiaoAirDrop-mDNS"];
 
     public async Task StartAsync()
     {
@@ -554,12 +623,12 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
         Task ProgressAsync(string next)
         {
             stage = next;
-            return say("starting", "正在" + next + "…");
+            return SayAsync("starting", "正在" + next + "…");
         }
         try
         {
-            if (_running) { await say("on", "AirDrop 已开启"); return; }
-            if (Faulted) { await say("error", "上次关闭未完整确认，请查看诊断日志"); return; }
+            if (_running) { await SayAsync("on", "AirDrop 已开启"); return; }
+            if (Faulted) { await SayAsync("error", "上次关闭未完整确认，请查看诊断日志"); return; }
             _verifiedOff = false;
             _starting = new CancellationTokenSource();
             _sessionFolder = null;
@@ -568,6 +637,7 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
             await ProgressAsync("检查专用 " + RadioHost.Backend.Name + " 网卡和驱动");
             RadioHost.ValidateInstalledLocation();
             await RadioHost.VerifyDeviceAsync();
+            token.ThrowIfCancellationRequested();
             await ProgressAsync("检查无线连接是否被占用");
             await ProgressAsync("检查上次连接的清理状态");
             // The recovery probe also verifies worker processes, awdl0 and its listener when there are no rules.
@@ -575,55 +645,50 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
             if (recoveredRules > 0)
                 await ProgressAsync("恢复上次中断的连接，已清理旧规则");
             token.ThrowIfCancellationRequested();
-            var target = RadioHost.Backend.IsRealtek ? null : RadioBackend.IndoorMacTarget();
+            var automatic = !RadioHost.Backend.IsRealtek && !_fixedFallback && RadioBackend.IndoorChannelsEnabled();
             await ProgressAsync("启动 AirDrop 网络接口");
-            await StartGenerationAsync(6, target, token);
-            if (target is not null && await _awdl!.HasPeerWindowsAsync(true, token))
+            try { await StartGenerationAsync(automatic, token); }
+            catch (Exception error) when (automatic && error is IOException or TimeoutException or Win32Exception)
             {
-                await ProgressAsync("切换到 Mac 的 5 GHz 信道");
-                if (!await CleanupAsync()) throw new IOException("初始无线会话未确认关闭");
-                try
-                {
-                    await StartGenerationAsync(149, target, token);
-                    if (!await _awdl!.HasPeerWindowsAsync(false, token))
-                        throw new IOException("信道 149 未确认目标 Mac");
-                }
-                catch (Exception error) when (error is IOException or TimeoutException or Win32Exception)
-                {
-                    recordError("信道 149 无法使用：" + error.Message);
-                    if (!await CleanupAsync()) throw;
-                    token.ThrowIfCancellationRequested();
-                    await ProgressAsync("恢复信道 6");
-                    await StartGenerationAsync(6, target, token);
-                }
+                recordError("自动信道启动失败：" + error.Message);
+                if (!await CleanupAsync()) throw;
+                token.ThrowIfCancellationRequested();
+                _fixedFallback = true;
+                automatic = false;
+                await ProgressAsync("恢复信道 6");
+                await StartGenerationAsync(false, token);
             }
             await ProgressAsync("确认 AirDrop 网络接口已就绪");
-            if (await AdapterCountAsync() != 1) throw new IOException("没有找到唯一的 AirDrop 网络接口");
-            for (var index = 0; index < Rules.Length; index++)
+            token.ThrowIfCancellationRequested();
+            using (var reservation = ReceiverPorts.Reserve())
             {
-                token.ThrowIfCancellationRequested();
-                await ProgressAsync(index == 0 ? "配置并核验文件传输通道" : "配置并核验设备发现通道");
-                var name = Rules[index];
-                if (await RuleExistsAsync(name)) throw new IOException("无线助手规则已被其他进程占用");
-                _ownedRules.Add(name);
-                await AddRuleAsync(name, index == 0 ? "TCP" : "UDP", index == 0 ? 8771 : 5353);
+                _receiverPort = ((System.Net.IPEndPoint)reservation.LocalEndPoint!).Port;
+                await FirewallRecovery.ConfigureAsync(_receiverPort, async protocol =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    await ProgressAsync(protocol == "TCP" ? "配置并核验文件传输通道" : "配置并核验设备发现通道");
+                    token.ThrowIfCancellationRequested();
+                    // Arm recovery before allowing the first write, never on an adapter/name conflict.
+                    _rulesMayExist = true;
+                });
             }
             token.ThrowIfCancellationRequested();
+            if (_radio!.Process.HasExited || _awdl!.Process.HasExited) throw new IOException("无线进程意外结束");
             _running = true;
-            await say("on", "AirDrop 已开启");
-            _ = MonitorAsync(_radio!, _awdl!);
+            await SayAsync("on", "AirDrop 已开启");
+            _ = MonitorAsync(_radio!, _awdl!, automatic);
         }
         catch (OperationCanceledException) { await CleanupAsync(); }
         catch (Exception error)
         {
             recordError(stage + "失败：" + error.Message);
             var cleaned = await CleanupAsync();
-            await say("error", stage + "失败：" + error.Message + (cleaned ? "" : "；停止未完整确认"));
+            await SayAsync("error", stage + "失败：" + error.Message + (cleaned ? "" : "；停止未完整确认"));
         }
         finally { _gate.Release(); }
     }
 
-    private async Task StartGenerationAsync(int channel, string? target, CancellationToken token)
+    private async Task StartGenerationAsync(bool automatic, CancellationToken token)
     {
         var backend = RadioHost.Backend;
         token.ThrowIfCancellationRequested();
@@ -643,23 +708,50 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
         _job = Native.KillOnCloseJob();
         _launchAttempted = true;
         _radio = DaemonProcess.Launch("radio", Path.Combine(RadioHost.InstallFolder, "runtime", backend.Executable),
-            backend.ChannelArguments(RadioHost.InstallFolder, channel), _sessionFolder, _job);
-        await _radio.WaitForAsync(backend.ReadyMarker, TimeSpan.FromSeconds(65), token);
-        string[] args = target is null ? backend.AwdlArguments : ["-c", channel.ToString(), "-r", "-t", "54", "-P", target];
+            backend.ChannelArguments(RadioHost.InstallFolder, automatic), _sessionFolder, _job);
+        await _radio.WaitForReadyAsync(TimeSpan.FromSeconds(65), token);
+        var args = backend.SessionArguments(automatic);
         _awdl = DaemonProcess.Launch("awdl", Path.Combine(RadioHost.InstallFolder, "runtime", "awdld.exe"), args, _sessionFolder, _job);
-        await _awdl.WaitForAsync("host interface awdl0, index ", TimeSpan.FromSeconds(35), token);
+        await _awdl.WaitForReadyAsync(TimeSpan.FromSeconds(35), token);
+        if (automatic && _awdl.Signals.Channel == 0) throw new IOException("自动信道未确认");
     }
 
-    private async Task MonitorAsync(DaemonProcess radio, DaemonProcess awdl)
+    private async Task MonitorAsync(DaemonProcess radio, DaemonProcess awdl, bool automatic)
     {
-        await Task.WhenAny(radio.Process.WaitForExitAsync(), awdl.Process.WaitForExitAsync());
+        var exited = Task.WhenAny(radio.Exited, awdl.Exited);
+        int reported = 0;
+        while (!exited.IsCompleted)
+        {
+            int channel = automatic ? awdl.Signals.Channel : RadioHost.Backend.IsRealtek ? 149 : 6;
+            if (channel != reported && channel is 6 or 149)
+            {
+                await _gate.WaitAsync();
+                try
+                {
+                    if (!_running || !ReferenceEquals(_awdl, awdl)) return;
+                    await SayAsync("channel", (automatic ? "auto/" : "fixed/") + channel);
+                    reported = channel;
+                }
+                finally { _gate.Release(); }
+            }
+            if (!automatic) { await exited; break; }
+            await Task.WhenAny(exited, awdl.Signals.WhenChannelChanges(reported));
+        }
         await _gate.WaitAsync();
         try
         {
             if (!_running || !ReferenceEquals(_radio, radio)) return;
             recordError("无线进程意外结束");
-            await CleanupAsync();
-            await say("error", "无线进程意外结束，AirDrop 已暂停；请查看诊断日志");
+            if (automatic && await CleanupAsync())
+            {
+                // The client revokes the old receiver and retries once through
+                // the authenticated start path. Never guess the operating channel.
+                _fixedFallback = true;
+                await SayAsync("retry", "自动信道连接中断，正在恢复信道 6。");
+                return;
+            }
+            if (!automatic) await CleanupAsync();
+            await SayAsync("error", "无线进程意外结束，AirDrop 已暂停；请查看诊断日志");
         }
         finally { _gate.Release(); }
     }
@@ -678,7 +770,7 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
                 {
                     try
                     {
-                        await say("stopping", "正在核实无线连接的关闭状态…");
+                        await SayAsync("stopping", "正在核实无线连接的关闭状态…");
                         await RadioHost.VerifyDeviceAsync();
                         if (!RadioHost.Backend.IsRealtek)
                         {
@@ -686,23 +778,23 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
                             if (!status.IsFresh && !status.IsStopped) throw new IOException("专用网卡未确认停止");
                         }
                         await FirewallRecovery.RecoverAsync();
-                        _ownedRules.Clear();
+                        _rulesMayExist = false;
                         _verifiedOff = true;
                         Faulted = false;
                     }
                     catch (Exception e)
                     {
                         Faulted = true;
-                        await say("error", "关闭状态未确认：" + e.Message);
+                        await SayAsync("error", "关闭状态未确认：" + e.Message);
                         return;
                     }
                 }
-                await say("off", "AirDrop 已关闭");
+                await SayAsync("off", "AirDrop 已关闭");
                 return;
             }
-            await say("stopping", "正在停止无线连接…");
+            await SayAsync("stopping", "正在停止无线连接…");
             var clean = await CleanupAsync();
-            await say(clean ? "off" : "error", clean ? "AirDrop 已关闭" : "停止未完整确认，请查看诊断日志");
+            await SayAsync(clean ? "off" : "error", clean ? "AirDrop 已关闭" : "停止未完整确认，请查看诊断日志");
         }
         finally { _gate.Release(); }
     }
@@ -712,36 +804,36 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
         _running = false;
         var radio = _radio;
         var awdl = _awdl;
-        if (radio is null && awdl is null && !_launchAttempted && _ownedRules.Count == 0) return true;
+        if (radio is null && awdl is null && !_launchAttempted && !_rulesMayExist) return true;
         var notes = new List<string>();
         var processOk = true;
         if (awdl is not null && !awdl.Process.HasExited) Native.Interrupt(awdl.Process);
         if (radio is not null && !radio.Process.HasExited)
         {
-            try { await radio.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
+            try { await radio.Exited.WaitAsync(TimeSpan.FromSeconds(2)); }
             catch (TimeoutException) { Native.Interrupt(radio.Process); }
         }
         foreach (var daemon in new[] { radio, awdl })
         {
             if (daemon is null) continue;
-            try { await daemon.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25)); }
+            try { await daemon.Exited.WaitAsync(TimeSpan.FromSeconds(25)); }
             catch (TimeoutException)
             {
                 processOk = false; notes.Add(daemon.Name + " graceful stop timed out; forced termination is a fault");
-                try { daemon.Process.Kill(entireProcessTree: true); await daemon.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+                try { daemon.Process.Kill(entireProcessTree: true); await daemon.Exited.WaitAsync(TimeSpan.FromSeconds(5)); }
                 catch (Exception e) when (e is Win32Exception or InvalidOperationException or TimeoutException) { notes.Add(e.Message); }
             }
             if (!daemon.Process.HasExited || daemon.Process.ExitCode != 0) processOk = false;
             if (daemon.Process.HasExited) daemon.Process.WaitForExit(); // Flush redirected line callbacks.
         }
         var rulesOk = true;
-        if (_ownedRules.Count > 0)
+        if (_rulesMayExist)
         {
             try
             {
                 // A name can be reused after creation. Recheck fixed filter ownership before removal.
                 await FirewallRecovery.RecoverAsync();
-                _ownedRules.Clear();
+                _rulesMayExist = false;
             }
             catch (Exception e) when (e is IOException or TimeoutException or Win32Exception) { rulesOk = false; notes.Add(e.Message); }
         }
@@ -758,8 +850,8 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
             }
             catch (Exception e) when (e is IOException or InvalidDataException or Win32Exception or TimeoutException or JsonException or UnauthorizedAccessException) { notes.Add(e.Message); }
         }
-        var marker = !_launchAttempted || radio is not null && radio.Saw(RadioHost.StopMarker);
-        var ready = !_launchAttempted || radio is not null && radio.Saw(RadioHost.Backend.ReadyMarker);
+        var marker = !_launchAttempted || radio is not null && radio.Signals.Stopped;
+        var ready = !_launchAttempted || radio is not null && radio.Signals.Ready;
         var clean = RadioHost.Backend.StopConfirmed(processOk, ready, marker, driverOk, adapterOk, rulesOk);
         Faulted = !clean;
         if (_sessionFolder is not null)
@@ -787,27 +879,6 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
         return JsonSerializer.Deserialize<int>(result);
     }
 
-    private static async Task<bool> RuleExistsAsync(string name) => JsonSerializer.Deserialize<bool>(
-        await SystemCommand.PowerShellAsync("[bool](Get-NetFirewallRule -PolicyStore PersistentStore -Name '" + name +
-            "' -ErrorAction SilentlyContinue) | ConvertTo-Json -Compress"));
-
-    private static async Task AddRuleAsync(string name, string protocol, int port)
-    {
-        var program = Path.Combine(RadioHost.InstallFolder, "python", "python.exe").Replace("'", "''");
-        await SystemCommand.PowerShellAsync("New-NetFirewallRule -PolicyStore PersistentStore -Name '" + name +
-            "' -DisplayName '虾条 AirDrop " + protocol + "' -Direction Inbound -Action Allow -Enabled True -Profile Any " +
-            "-InterfaceAlias awdl0 -Program '" + program + "' -RemoteAddress fe80::/64 -Protocol " + protocol +
-            " -LocalPort " + port + " -EdgeTraversalPolicy Block -ErrorAction Stop | Out-Null;" +
-            "$r=Get-NetFirewallRule -PolicyStore PersistentStore -Name '" + name + "';" +
-            "$a=$r|Get-NetFirewallApplicationFilter;$i=$r|Get-NetFirewallInterfaceFilter;" +
-            "$n=$r|Get-NetFirewallAddressFilter;$p=$r|Get-NetFirewallPortFilter;" +
-            "if($r.Enabled -ne 'True' -or $r.Action -ne 'Allow' -or $r.Direction -ne 'Inbound' -or $r.Profile -ne 'Any' " +
-            "-or $r.EdgeTraversalPolicy -ne 'Block' -or $a.Program -ne '" + program +
-            "' -or @($i.InterfaceAlias).Count -ne 1 -or $i.InterfaceAlias -ne 'awdl0' -or " +
-            "@($n.RemoteAddress).Count -ne 1 -or $n.RemoteAddress -notin @('fe80::/64','fe80::/255.255.255.255.255.255.255.255.0.0.0.0.0.0.0.0') " +
-            "-or $p.LocalPort -ne '" + port + "' -or $p.Protocol -ne '" + protocol + "'){throw 'Firewall scope verification failed'}");
-    }
-
     public void Dispose()
     {
         _starting?.Cancel();
@@ -815,18 +886,71 @@ internal sealed class RadioSession(Func<string, string, Task> say, Action<string
     }
 }
 
+// The marker may arrive before the caller starts waiting. Keep the observed
+// state and subscribe under the same lock so transitions cannot be missed.
+internal sealed class DaemonSignals(string readyMarker, bool observeChannel)
+{
+    private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _gate = new();
+    private TaskCompletionSource? _changed;
+    private volatile int _channel;
+    private volatile bool _stopped;
+    internal int Channel => _channel;
+    internal bool Ready => _ready.Task.IsCompletedSuccessfully;
+    internal bool Stopped => _stopped;
+
+    internal void Record(string text)
+    {
+        if (observeChannel && text.Contains("auto channel confirmed ", StringComparison.Ordinal) &&
+            DaemonProcess.ConfirmedChannel(text) is int next)
+        {
+            lock (_gate)
+            {
+                if (_channel != next)
+                {
+                    _channel = next;
+                    _changed?.TrySetResult();
+                    _changed = null;
+                }
+            }
+        }
+        if (!Ready && text.Contains(readyMarker, StringComparison.Ordinal)) _ready.TrySetResult();
+        if (!_stopped && text.Contains(RadioHost.StopMarker, StringComparison.Ordinal)) _stopped = true;
+    }
+
+    internal Task WhenChannelChanges(int reported)
+    {
+        lock (_gate)
+        {
+            if (_channel != reported) return Task.CompletedTask;
+            return (_changed ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+    }
+
+    internal async Task WaitForReadyAsync(string name, Task exited, TimeSpan limit, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        try { await Task.WhenAny(_ready.Task, exited).WaitAsync(limit, cancellation); }
+        catch (TimeoutException) { throw new TimeoutException(name + " 启动超时"); }
+        cancellation.ThrowIfCancellationRequested();
+        if (exited.IsCompleted || !Ready) throw new IOException(name + " 启动失败，请查看诊断日志");
+    }
+}
+
 internal sealed class DaemonProcess : IDisposable
 {
-    private readonly HashSet<string> _markers = [];
     private readonly object _gate = new();
-    private readonly StreamWriter _log;
-    private long _written;
+    private readonly RollingLog _log;
     private bool _disposed;
-    private int _betterWindows, _reachableWindows;
+    internal DaemonSignals Signals { get; }
+    internal Task Exited { get; private set; } = null!;
     public string Name { get; }
     public Process Process { get; }
-    private DaemonProcess(string name, Process process, StreamWriter log) { Name = name; Process = process; _log = log; }
-    internal bool Saw(string marker) { lock (_gate) return _markers.Contains(marker); }
+    private DaemonProcess(string name, Process process, RollingLog log)
+    {
+        Name = name; Process = process; _log = log;
+        Signals = new(name == "awdl" ? "host interface awdl0, index " : RadioHost.Backend.ReadyMarker, name == "awdl");
+    }
 
     internal static DaemonProcess Launch(string name, string executable, string[] arguments, string logs, SafeFileHandle job)
     {
@@ -839,8 +963,7 @@ internal sealed class DaemonProcess : IDisposable
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         var process = new Process { StartInfo = info };
-        var log = new StreamWriter(new FileStream(Path.Combine(logs, name + ".log"), FileMode.CreateNew,
-            FileAccess.Write, FileShare.Read), new UTF8Encoding(false)) { AutoFlush = true };
+        var log = new RollingLog(Path.Combine(logs, name + ".log"), 2 * 1024 * 1024);
         var daemon = new DaemonProcess(name, process, log);
         process.OutputDataReceived += daemon.Record;
         process.ErrorDataReceived += daemon.Record;
@@ -854,6 +977,7 @@ internal sealed class DaemonProcess : IDisposable
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "无法约束无线子进程生命周期");
             }
             process.BeginOutputReadLine(); process.BeginErrorReadLine();
+            daemon.Exited = process.WaitForExitAsync();
             return daemon;
         }
         catch { daemon.Dispose(); throw; }
@@ -865,46 +989,20 @@ internal sealed class DaemonProcess : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            var slots = System.Text.RegularExpressions.Regex.Match(text, @"\bpeer slots ch6=(\d{1,2}) ch149=(\d{1,2})$");
-            if (slots.Success)
-            {
-                int six = int.Parse(slots.Groups[1].Value), high = int.Parse(slots.Groups[2].Value);
-                _betterWindows = RadioBackend.PeerWindowUsable(six, high, true) ? _betterWindows + 1 : 0;
-                _reachableWindows = RadioBackend.PeerWindowUsable(six, high, false) ? _reachableWindows + 1 : 0;
-            }
-            foreach (var marker in new[] { RadioBackend.MediaTek.ReadyMarker, RadioBackend.Realtek.ReadyMarker, "host interface awdl0, index ", RadioHost.StopMarker })
-                if (text.Contains(marker, StringComparison.Ordinal)) _markers.Add(marker);
-            if (_written < 4 * 1024 * 1024)
-            {
-                _log.WriteLine(text);
-                _written += Encoding.UTF8.GetByteCount(text) + 2;
-            }
+            Signals.Record(text);
+            _log.WriteLine(text);
         }
     }
 
-    internal async Task WaitForAsync(string marker, TimeSpan limit, CancellationToken cancellation)
-    {
-        var clock = Stopwatch.StartNew();
-        while (!Saw(marker))
-        {
-            cancellation.ThrowIfCancellationRequested();
-            if (Process.HasExited) throw new IOException(Name + " 启动失败，请查看诊断日志");
-            if (clock.Elapsed >= limit) throw new TimeoutException(Name + " 启动超时");
-            await Task.Delay(150, cancellation);
-        }
-    }
+    internal Task WaitForReadyAsync(TimeSpan limit, CancellationToken cancellation) =>
+        Signals.WaitForReadyAsync(Name, Exited, limit, cancellation);
 
-    internal async Task<bool> HasPeerWindowsAsync(bool compare, CancellationToken token)
+    internal static int? ConfirmedChannel(string line)
     {
-        var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < TimeSpan.FromSeconds(10))
-        {
-            token.ThrowIfCancellationRequested();
-            if (Process.HasExited) throw new IOException("AWDL 已退出");
-            lock (_gate) if ((compare ? _betterWindows : _reachableWindows) >= 2) return true;
-            await Task.Delay(150, token);
-        }
-        return false;
+        if (line.Length is < 30 or > 56) return null;
+        var match = System.Text.RegularExpressions.Regex.Match(line,
+            @"\A[0-9]{2}:[0-9]{2}:[0-9]{2} INFO\s*: auto channel confirmed (6|149)\z");
+        return match.Success ? match.Groups[1].Value == "6" ? 6 : 149 : null;
     }
 
     public void Dispose() { lock (_gate) { _disposed = true; _log.Dispose(); } Process.Dispose(); }
@@ -912,25 +1010,44 @@ internal sealed class DaemonProcess : IDisposable
 
 internal static class SystemCommand
 {
-    internal static Task<string> PowerShellAsync(string script) => RunAsync(
+    internal static Task<string> PowerShellAsync(string script, Func<StreamReader, StreamWriter, Task>? exchange = null) => RunAsync(
         Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"),
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
-         Convert.ToBase64String(Encoding.Unicode.GetBytes("$ErrorActionPreference='Stop';" + script))], TimeSpan.FromSeconds(35));
+         Convert.ToBase64String(Encoding.Unicode.GetBytes("$ErrorActionPreference='Stop';" + script))], TimeSpan.FromSeconds(35), exchange);
 
-    internal static async Task<string> RunAsync(string executable, string[] arguments, TimeSpan timeout)
+    internal static async Task<string> RunAsync(string executable, string[] arguments, TimeSpan timeout,
+        Func<StreamReader, StreamWriter, Task>? exchange = null)
     {
         var info = new ProcessStartInfo(executable)
-        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+          RedirectStandardInput = exchange is not null };
+        if (exchange is not null) info.StandardInputEncoding = Encoding.ASCII;
         foreach (var arg in arguments) info.ArgumentList.Add(arg);
         using var process = Process.Start(info) ?? throw new IOException("无法启动系统工具");
-        var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
-        try { await process.WaitForExitAsync().WaitAsync(timeout); }
-        catch (TimeoutException) { process.Kill(entireProcessTree: true); throw; }
-        var result = await output;
-        var error = await errors;
-        if (process.ExitCode != 0) throw new IOException(error.Trim().Length > 0 ? error.Trim() : "系统工具执行失败：" + process.ExitCode);
-        return result.Trim();
+        try
+        {
+            if (exchange is not null)
+            {
+                using var input = process.StandardInput;
+                await exchange(process.StandardOutput, input);
+            }
+            var output = process.StandardOutput.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(timeout);
+            var result = await output;
+            var error = await errors;
+            if (process.ExitCode != 0) throw new IOException(error.Trim().Length > 0 ? error.Trim() : "系统工具执行失败：" + process.ExitCode);
+            return result.Trim();
+        }
+        catch
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            throw;
+        }
     }
 }
 

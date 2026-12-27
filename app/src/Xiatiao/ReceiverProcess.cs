@@ -12,8 +12,10 @@ namespace Winawdl.Xiatiao;
 internal sealed class ReceiverProcess : IDisposable
 {
     private Process? _process;
-    private bool _stopping;
+    private volatile bool _stopping;
+    private Task? _reader;
     private readonly object _write = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pendingSettings = new();
     public event Action<JsonElement>? Event;
     public event Action<string>? Failed;
     public static void EnsureIdentity(string keys)
@@ -30,7 +32,7 @@ internal sealed class ReceiverProcess : IDisposable
         using var made = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(365));
         File.WriteAllText(key, pair.ExportPkcs8PrivateKeyPem()); File.WriteAllText(cert, made.ExportCertificatePem());
     }
-    public void Start(string name, string folder, string? dataRoot = null, bool loopback = false, int port = 8771)
+    public void Start(string name, string folder, string? dataRoot = null, bool loopback = false, int port = ReceiverPorts.Preferred)
     {
         if (_process is not null) throw new InvalidOperationException("接收进程已启动");
         dataRoot ??= Store.Root; Directory.CreateDirectory(folder);
@@ -39,34 +41,65 @@ internal sealed class ReceiverProcess : IDisposable
         var info = new ProcessStartInfo(Path.Combine(root, "python", "python.exe"))
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
           StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Path.Combine(root, "receiver") };
-        foreach (var arg in new[] { "-B", "-u", Path.Combine(root, "receiver", "engine.py"), "--name", name, "--outdir", folder, "--keys", keys, "--iface", "awdl0", "--port", port.ToString() }) info.ArgumentList.Add(arg);
+        foreach (var arg in new[] { "-B", "-u", Path.Combine(root, "receiver", "engine.py"), "--name=" + name, "--outdir=" + folder, "--keys", keys, "--iface", "awdl0", "--port", port.ToString() }) info.ArgumentList.Add(arg);
         info.ArgumentList.Add("--auto-accept-offers");
         if (loopback) info.ArgumentList.Add("--loopback");
         info.Environment["PYTHONUTF8"] = "1";
         _stopping = false;
         _process = Process.Start(info) ?? throw new IOException("无法启动接收服务");
-        _ = ReadAsync(_process, dataRoot);
+        _reader = ReadAsync(_process, dataRoot);
     }
     private async Task ReadAsync(Process process, string dataRoot)
     {
         var errors = Task.Run(async () =>
         {
-            var path = Path.Combine(dataRoot, "receiver.log");
-            if (File.Exists(path) && new FileInfo(path).Length > 2_000_000) File.Move(path, path + ".previous", true);
-            using var log = new StreamWriter(path, true, Encoding.UTF8) { AutoFlush = true };
-            while (await process.StandardError.ReadLineAsync() is { } line) await log.WriteLineAsync(line);
+            using var log = new RollingLog(Path.Combine(dataRoot, "receiver.log"), 1_000_000,
+                () => Event?.Invoke(JsonSerializer.SerializeToElement(new { @event = "log_unavailable" })));
+            await DrainErrorsAsync(process.StandardError, log);
         });
         try
         {
-            while (await process.StandardOutput.ReadLineAsync() is { } line)
+            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
                 if (line.Length > 1048576) throw new IOException("接收服务消息过大");
-                using var doc = JsonDocument.Parse(line); Event?.Invoke(doc.RootElement.Clone());
+                using var doc = JsonDocument.Parse(line);
+                var message = doc.RootElement.Clone();
+                if (message.TryGetProperty("event", out var kind) && kind.GetString() == "settings" &&
+                    message.TryGetProperty("id", out var id) && id.GetString() is { } key &&
+                    _pendingSettings.TryRemove(key, out var reply))
+                    reply.TrySetResult(message);
+                else Event?.Invoke(message);
             }
-            await process.WaitForExitAsync(); await errors;
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await errors.ConfigureAwait(false);
             if (!_stopping) Failed?.Invoke("接收服务意外停止，请重新打开 AirDrop");
         }
         catch (Exception e) when (e is IOException or JsonException or InvalidOperationException) { if (!_stopping) Failed?.Invoke(e.Message); }
+        finally
+        {
+            foreach (var key in _pendingSettings.Keys)
+                if (_pendingSettings.TryRemove(key, out var reply)) reply.TrySetException(new IOException("接收服务已停止"));
+        }
+    }
+    internal static async Task DrainErrorsAsync(TextReader input, RollingLog log)
+    {
+        while (await input.ReadLineAsync() is { } line)
+        {
+            // Only the engine's structured records are safe to persist. Tracebacks may carry user paths.
+            if (line.StartsWith("XAT ", StringComparison.Ordinal)) log.WriteLine(line[4..]);
+        }
+    }
+    internal async Task<JsonElement> ChangeAsync(string field, string value)
+    {
+        var key = Guid.NewGuid().ToString("N");
+        var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingSettings[key] = reply;
+        try
+        {
+            Send(new Dictionary<string,string> { ["do"] = "set", ["id"] = key, [field] = value });
+            return await reply.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        finally { _pendingSettings.TryRemove(key, out _); }
     }
     public void Send(object command)
     {
@@ -84,12 +117,13 @@ internal sealed class ReceiverProcess : IDisposable
             if (!process.HasExited)
             {
                 Send(new { @do = "quit" }); process.StandardInput.Close();
-                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)); }
-                catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false); }
+                catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync().ConfigureAwait(false); }
             }
+            if (_reader is not null) await _reader.ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or InvalidOperationException) { }
-        finally { process.Dispose(); _process = null; }
+        finally { process.Dispose(); _process = null; _reader = null; }
     }
     public void Dispose() { _stopping = true; try { _process?.StandardInput.Close(); } catch (IOException) { } }
 }
