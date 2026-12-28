@@ -1,0 +1,28 @@
+<UserControl x:Class="Winawdl.Xiatiao.TransferStrip" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Winawdl.Xiatiao"
+             FontFamily="{x:Static local:DesktopTheme.Font}" FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}">
+    <UserControl.Resources><ResourceDictionary Source="UiStyles.xaml"/></UserControl.Resources>
+    <Grid x:Name="Backdrop" Background="{DynamicResource InviteBgBrush}">
+        <Grid x:Name="Body" Margin="20,0">
+            <Grid.RowDefinitions><RowDefinition Height="60"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <DockPanel Margin="0,0,9,0">
+                <Border DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="6" Margin="0,0,11,0"
+                        Background="{DynamicResource ControlBgBrush}" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="1">
+                    <Path Width="22" Height="22" Stretch="Uniform" Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.45"
+                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                          Data="M11,1 V14 M6,9 L11,14 L16,9 M5,7 H2 L1,19 H21 L20,7 H17 M1,15 H6 L8,17 H14 L16,15 H21"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock x:Name="Heading" FontSize="13" FontWeight="SemiBold" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+                    <TextBlock x:Name="Detail" Style="{StaticResource SecondaryText}" Margin="0,1,0,0"/>
+                </StackPanel>
+            </DockPanel>
+            <UniformGrid x:Name="Choices" Grid.Column="1" Columns="2" Rows="1" VerticalAlignment="Center">
+                <Button x:Name="Decline" Content="{local:Loc '拒绝'}" Command="{Binding DeclineCommand}" Margin="0,0,4,0" MinWidth="64" Style="{StaticResource ActionButton}"/>
+                <Button x:Name="Accept" Content="{local:Loc '接收'}" Command="{Binding AcceptCommand}" Margin="4,0,0,0" MinWidth="64" Style="{StaticResource PrimaryButton}"/>
+            </UniformGrid>
+        </Grid>
+        <ProgressBar x:Name="Line" Style="{StaticResource TransferProgress}" VerticalAlignment="Bottom" Maximum="100"/>
+    </Grid>
+</UserControl>

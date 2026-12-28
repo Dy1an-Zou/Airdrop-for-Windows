@@ -14,7 +14,8 @@ function Read-OwnedNames {
 }
 function Assert-Idle($rules) {
     if (@(Get-Process -ErrorAction Stop | Where-Object {
-        $_.ProcessName -in @('winawdl_mt7925', 'winawdl_radio', 'awdld')
+        $_.ProcessName -in @('winawdl_mt7925', 'winawdl_radio', 'awdld') -or
+            $_.ProcessName -match '^nekodrop-radio(?:-[a-z0-9]+)?$'
     }).Count) { throw '无线进程仍在运行，未清理旧规则' }
     $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
     if (@($adapters | Where-Object {
@@ -42,7 +43,8 @@ function Assert-Rule($rule, [int]$ExpectedPort = 0) {
     if ($app.Count -ne 1 -or $iface.Count -ne 1 -or $address.Count -ne 1 -or $ports.Count -ne 1) {
         throw '同名防火墙规则的筛选条件不明确，已保留'
     }
-    if ($rule.Name -notin $names -or $rule.DisplayName -ne ('虾条 AirDrop ' + $protocol) -or
+    # Only the product label changed. Preserve recognition of previously installed rules for recovery.
+    if ($rule.Name -notin $names -or $rule.DisplayName -notin @("Airdrop for Windows $protocol","虾条 AirDrop $protocol") -or
         $rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
         $rule.Profile -ne 'Any' -or $rule.EdgeTraversalPolicy -ne 'Block' -or
         $rule.PolicyStoreSourceType -ne 'Local' -or $app[0].Program -ine $program -or
@@ -96,7 +98,7 @@ if ($PSBoundParameters.ContainsKey('ReceiverPort')) {
         [Console]::Out.WriteLine($protocol)
         if ([Console]::ReadLine() -cne 'continue') { throw '已取消防火墙配置' }
         $options = @{
-            Name=$name; DisplayName=('虾条 AirDrop ' + $protocol); Direction='Inbound'; Action='Allow'
+            Name=$name; DisplayName=('Airdrop for Windows ' + $protocol); Direction='Inbound'; Action='Allow'
             PolicyStore='PersistentStore'; Enabled='True'; Profile='Any'; InterfaceAlias='awdl0'
             Program=$program; RemoteAddress='fe80::/64'; Protocol=$protocol; LocalPort=$port
             EdgeTraversalPolicy='Block'; ErrorAction='Stop'

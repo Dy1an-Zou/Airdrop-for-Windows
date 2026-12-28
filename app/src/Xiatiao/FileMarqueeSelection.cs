@@ -211,8 +211,11 @@ public static class FileMarqueeSelection
         protected override void OnRender(DrawingContext context)
         {
             context.PushClip(new RectangleGeometry(Viewport));
-            context.DrawRectangle(new SolidColorBrush(Color.FromArgb(35, 15, 126, 255)),
-                new Pen(new SolidColorBrush(Color.FromRgb(15, 126, 255)), 1), Rectangle);
+            var accent = (AdornedElement as FrameworkElement)?.TryFindResource("AccentBrush") as Brush ?? SystemColors.HighlightBrush;
+            context.PushOpacity(.14);
+            context.DrawRectangle(accent, null, Rectangle);
+            context.Pop();
+            context.DrawRectangle(null, new Pen(accent, 1), Rectangle);
             context.Pop();
         }
     }

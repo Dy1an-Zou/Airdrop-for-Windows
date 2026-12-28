@@ -20,7 +20,7 @@ internal static class UiChecks
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             using var model = new AppController(true); model.Preview(false);
             var fixtures = Path.Combine(folder, "fixtures"); Directory.CreateDirectory(fixtures);
-            for (var i = 0; i < 24; i++)
+            for (var i = 0; i < 65; i++)
             {
                 var path = Path.Combine(fixtures, i == 0 ? "虾条图标.png" : $"资料 {i:00}.txt");
                 if (i == 0) File.Copy(Path.Combine(AppContext.BaseDirectory, "assets", "xiatiao-airdrop.png"), path, true);

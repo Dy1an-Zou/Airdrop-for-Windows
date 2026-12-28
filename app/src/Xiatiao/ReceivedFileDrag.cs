@@ -16,6 +16,7 @@ internal sealed class ReceivedFileDrag
     private readonly Action<Exception> _error;
     private readonly Action _succeeded;
     private ReceivedItem? _pressed;
+    private ListBoxItem? _capture;
     private Point _origin;
     private bool _deferSelection;
 
@@ -24,8 +25,16 @@ internal sealed class ReceivedFileDrag
         _list = list; _error = error; _succeeded = succeeded;
         list.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            if (e.OriginalSource is DependencyObject source && Begin(source, e.GetPosition(list), Keyboard.Modifiers, e.ClickCount))
-                e.Handled = true;
+            if (e.OriginalSource is not DependencyObject source || !Begin(source, e.GetPosition(list), Keyboard.Modifiers, e.ClickCount))
+                return;
+            e.Handled = true;
+            // Suppressing the ListBox's default down also suppresses its capture.
+            // Keep a fast drag alive when the pointer leaves the window in one move.
+            if (ItemsControl.ContainerFromElement(list, source) is ListBoxItem tile)
+            {
+                tile.Focus();
+                if (Mouse.Capture(tile, CaptureMode.SubTree)) _capture = tile;
+            }
         };
         list.PreviewMouseMove += Move;
         list.PreviewMouseLeftButtonUp += (_, e) => { if (EndClick()) e.Handled = true; };
@@ -52,7 +61,12 @@ internal sealed class ReceivedFileDrag
              Math.Abs(point.Y - _origin.Y) < SystemParameters.MinimumVerticalDragDistance)) return null;
         var pressed = _pressed; Reset();
         if (!_list.SelectedItems.Contains(pressed)) return null;
-        var paths = LivePhotos.Expand(_list.SelectedItems.Cast<ReceivedItem>(), stillOnly)
+        return BuildPayload(_list.SelectedItems.Cast<ReceivedItem>(), stillOnly);
+    }
+
+    internal static DataObject? BuildPayload(IEnumerable<ReceivedItem> selected, bool stillOnly)
+    {
+        var paths = LivePhotos.Expand(selected, stillOnly)
             .Select(FileIdentity.VerifiedPath).ToArray();
         if (paths.Length == 0) return null;
         var files = new StringCollection(); files.AddRange(paths);
@@ -85,5 +99,12 @@ internal sealed class ReceivedFileDrag
         { Reset(); e.Handled = true; _error(error); }
     }
 
-    private void Reset() { _pressed = null; _deferSelection = false; }
+    private void Reset()
+    {
+        var captured = _capture;
+        _capture = null;
+        _pressed = null;
+        _deferSelection = false;
+        if (captured?.IsMouseCaptured == true) captured.ReleaseMouseCapture();
+    }
 }

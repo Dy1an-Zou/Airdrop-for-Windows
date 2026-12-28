@@ -1,18 +1,36 @@
 # 构建与打包
 
-当前源码为 [0.2.14](releases/v0.2.14.md)。MT7925 的两个用户态无线程序与桌面端配套使用，构建前请核对[当前组件摘要](DEPENDENCIES.json)。[安装说明](INSTALL.md)适用于已发布的 0.2.10 ZIP，旧包的组件摘要保存在 [0.2.10 来源记录](PROVENANCE.json)中。
+桌面源码版本为 [0.2.19](releases/v0.2.19.md)。[0.2.14 版本说明](releases/v0.2.14.md)保留了 MT7925 的组件背景。MT7925 的两个用户态无线程序与桌面端配套使用，构建前请核对[当前组件摘要](DEPENDENCIES.json)。[安装说明](INSTALL.md)适用于已发布的 0.2.10 ZIP，旧包的组件摘要保存在 [0.2.10 来源记录](PROVENANCE.json)中。
 
-The [0.2.14 source](releases/v0.2.14.md#english) requires the matching MT7925 user-mode binaries listed in [DEPENDENCIES.json](DEPENDENCIES.json). The [installation guide](INSTALL.md#english) covers the 0.2.10 ZIP. The EXE setup project targets older versions.
+The current desktop source is [0.2.19](releases/v0.2.19.md#english). The MT7925 build uses the user-mode components listed in [DEPENDENCIES.json](DEPENDENCIES.json). For other adapters, check the [experimental build requirements](MULTIRADIO.md#english) and [component sources](MULTIRADIO-SOURCES.md). The [installation guide](INSTALL.md#english) applies to the older 0.2.10 ZIP.
 
 ## 桌面应用
 
-需要 Windows x64、.NET SDK 10，以及运行时的 .NET Desktop Runtime 10 x64。当前项目没有额外 NuGet 包依赖。
+需要 Windows x64、.NET SDK 10，以及运行时的 .NET Desktop Runtime 10 x64。当前项目没有额外 NuGet 包依赖。完整打包还需要 x64 PowerShell 7.4 或更新版本、Visual Studio 2022 的 MSVC x64 C++ 工具和 Windows SDK。以下命令从仓库根目录执行。
 
 ```powershell
 dotnet build .\app\XiatiaoAirDrop.csproj -c Release
+.\app\shell\build.ps1 -OutputDir .\build\app\XiatiaoAirDrop -ChecksDir .\build\app\shell-checks -CheckMutations
 ```
 
-输出为 `build/app/XiatiaoAirDrop/`，中间文件在 `build/app/obj/`。只运行这个输出不能启用无线收发：高权限助手要求固定安装目录、完整包清单和指定硬件。0.2.3 的中文 / English 字典嵌入桌面程序集，软件默认中文，可通过主窗口语言选择器切换。
+输出为 `build/app/XiatiaoAirDrop/`，中间文件在 `build/app/obj/`。只运行这个输出不能启用无线收发：高权限助手要求固定安装目录、完整包清单和指定硬件。中文和英文字典嵌入桌面程序集，软件默认中文，可通过设置中的语言选择器切换。
+
+第二步在桌面输出下生成 `shell\XiatiaoExplorer.dll`、注册脚本、身份包清单及图标。隔离检查会创建真实的 Windows 文件选择对象，调用这份 DLL，把单选和多选文件交给临时模拟程序核对参数。它不注册菜单、不启动桌面应用，也不发送文件。可选的 `-CheckMutations` 另外检查误接受文件夹和传错文件两种错误。`shell-checks` 必须放在打包目录外。
+
+## 多网卡实验包
+
+在 Windows x64 上使用 PowerShell 7。先按上节构建桌面程序，并按下文准备独立的 Python 3.14 x64 嵌入版。解压 [innoextract_win 670](https://github.com/UserUnknownFactor/innoextract_win/releases/tag/670) 到 `tools/innoextract`，核对[来源、许可证及固定摘要](MULTIRADIO-SOURCES.md)。准备脚本下载已固定的上游安装器作为数据，只提取指定的无线组件、许可和驱动参考文件，不会运行安装器。重复执行时会复用校验匹配的输入。
+
+~~~powershell
+$inputs = Join-Path $PWD 'artifacts\multi'
+$extract = (Resolve-Path '.\tools\innoextract\innoextract.exe').Path
+.\app\scripts\fetch-multiradio.ps1 -OutputDir $inputs -InnoExtract $extract
+dotnet build .\app\tests\FileInteractionChecks.csproj -c Release "-p:RadioInputRoot=$inputs"
+.\app\scripts\package-xiatiao.ps1 -Backend multi -RuntimeDir $inputs -PublishDir .\build\app\XiatiaoAirDrop -PythonDir .\tools\python -OutputDir .\dist\Xiatiao-MultiRadio
+dotnet .\dist\Xiatiao-MultiRadio\XiatiaoAirDrop.dll --xiatiao-radio-bundle-check
+~~~
+
+`-Installer` 可指定已下载的原始 v3.6.5 安装器。`driver/` 留在输入目录供设备维护者核对，不进入安装包。以上步骤不会启动无线进程。实际设备还需通过[多网卡安装说明](MULTIRADIO.md)中的只读驱动预检。
 
 ## AWDL 和用户态无线进程
 
@@ -55,7 +73,7 @@ python .\driver\mt7925\build_driver.py --artifact-dir .\artifacts\kernel --compi
 
 依赖来源与摘要见 [DEPENDENCIES.json](DEPENDENCIES.json)。自行准备以下目录：
 
-- `PublishDir`：本次桌面构建输出。
+- `PublishDir` 为本次桌面构建输出，包含上文生成的 `shell` 目录。MT7925 和多网卡打包都复用这份产物，打包脚本不会再调用编译器。
 - `PythonDir`：官方便携 Python x64 解压目录，保留原 LICENSE。
 - `RuntimeDir`：`awdld.exe`、`winawdl_mt7925.exe`、原样 `wintun.dll`。
 - `FirmwareDir`：两份指定 MediaTek 固件及原 `LICENCE.mediatek`。
@@ -74,6 +92,44 @@ python .\driver\mt7925\build_driver.py --artifact-dir .\artifacts\kernel --compi
 内部程序标识和默认安装目录仍为 `XiatiaoAirDrop` / `C:\Program Files\XiatiaoAirDrop`，显示名称为「Airdrop for Windows」。
 
 将运行目录中的文件以相对路径打成 ZIP，确保 `runtime-manifest.json` 在 ZIP 根目录。只压缩清单列出的文件和清单本身。说明文件与校验和放在包外。本轮在同一台电脑的两个输出目录重建了两个无线程序，分别得到相同的 SHA-256。尚未验证其他电脑或不同工具链的构建结果。
+
+## 0.2.19 本地构建后的安装与文件右键菜单
+
+0.2.19 仅发布源码。请先按上文生成完整目录。下面以 MT7925 为例，多网卡版把 `$package` 改成 `.\dist\Xiatiao-MultiRadio`，并先核对[驱动、适配器和地区选项](MULTIRADIO.md)。旧版单 EXE 安装器只适用于它固定的旧版载荷。
+
+~~~powershell
+$package = (Resolve-Path .\dist\XiatiaoAirDrop).Path
+& "$package\scripts\install-xiatiao.ps1" -PackageDir $package -ValidatePackageOnly
+~~~
+
+此命令只检查包内文件与 SHA-256，不启动应用、不检查硬件、不写系统设置。新包的 `runtime-manifest.json` 含 `explorerIntegration`，校验覆盖 `shell`、六个完整静态字体、两份 OFL 许可证和 `source/app` 下的源码、`app.manifest` 及 `shell` 构建文件。旧包没有右键组件时仍可按旧流程安装。
+
+正式安装使用同一账户的管理员 PowerShell 7。先正常退出并用旧版对应的卸载脚本移除已有安装，脚本会保留个人文件和驱动。以下命令从解压目录运行。
+
+~~~powershell
+.\scripts\install-xiatiao.ps1
+~~~
+
+安装脚本在受保护的程序目录内注册当前用户的「隔空投送」。完成后从开始菜单以普通用户身份打开 Airdrop for Windows。可右键单个文件或多选文件，在 Airdrop for Windows 里选择接收设备并确认发送。文件夹和文件夹背景没有这一命令。原生入口最多接收 256 个文件，完整命令行含结束符最多 32,767 个 UTF-16 码元，超限时不会只提交部分文件。
+
+Windows 11 x64 已启用开发者模式时，脚本通过[外部位置身份包](https://learn.microsoft.com/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps)注册 [IExplorerCommand](https://learn.microsoft.com/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer)。不符合条件或无法注册包时，`menu=classic` 表示启用当前账户的经典菜单，可在「显示更多选项」中查找。脚本不会开启开发者模式、导入证书或重启资源管理器。已注册包的 COM 激活检查失败会返回错误，以免留下重复入口。
+
+首次注册需要在安装目录创建 Windows 包元数据。安装账户的管理员进程会检查身份包、应用路径、右键命令和 COM 声明。此时 `menu=modern` 与 `comVerified=false` 表示已登记，尚未在资源管理器所用的普通用户身份下激活命令。需要修复时用同一账户的管理员终端执行 `-Action Install`。仅移除菜单可改用 `-Action Uninstall`。
+
+从普通用户终端运行下面的 `Verify`。它会检查安装清单和实际注册项，原生模式还会激活 COM 接口，成功时返回 `comVerified=true`。
+
+~~~powershell
+$root = Join-Path $env:ProgramFiles 'XiatiaoAirDrop'
+powershell.exe -NoProfile -NonInteractive -File "$root\shell\Register-Explorer.ps1" -Action Verify
+~~~
+
+若输出 `menu=modern`，还可从仓库根目录运行以下只读检查。它通过系统激活已注册的 COM 类，核对标题、提示、图标、单选、多选和文件夹状态，不调用发送命令。应用设为英文时，在下方命令末尾加上参数 `en`。资源管理器实际显示效果和手机收发需另行确认。
+
+~~~powershell
+.\build\app\shell-checks\VerifyExplorer.exe --registered $root
+~~~
+
+完整卸载时先从托盘退出 Airdrop for Windows，再从解压目录用安装账户的管理员 PowerShell 7 运行 `.\scripts\uninstall-xiatiao.ps1`。卸载脚本先撤销本软件的菜单，再移除安装文件。若发现同名菜单属于其他应用或内容已被修改，会停止处理。
 
 ## 0.2.3 单 EXE 安装器
 
@@ -109,11 +165,11 @@ $setupOutputDir = 'C:\Build\Airdrop-for-Windows\installer\'
 
 桌面编译成功，零警告。`XiatiaoAirDrop.exe --xiatiao-render <输出目录>` 在实际 WPF 布局中检查普通窗口、窄窗口滚动条、滚动到底部及恢复普通尺寸；两个开关的右边缘差均为 0 DIP。折叠设置后顶部开关保持可见，展开后恢复对齐。检查同时生成布局截图和 `switch-alignment.json`；没有发送桌面输入。无线及文件传输后端未改变，该轮未重做手机收发验收。
 
-## 0.2.3 当前验证状态
+## 0.2.3 验证记录（历史）
 
 本轮已实现界面中英切换、唯一匹配网卡自动识别和单 EXE 安装 / 更新 / 卸载入口，当前结果如下：
 
-| 检查范围 | 0.2.3 当前结果 |
+| 检查范围 | 0.2.3 当时的结果 |
 | --- | --- |
 | 桌面候选编译 | 顶栏语言选择器的最终布局已重新编译，通过，0 错误、0 警告。 |
 | 语言行为 | 语言偏好持久化、状态中英双向切换、用户文件名保留，共 3 项通过。 |

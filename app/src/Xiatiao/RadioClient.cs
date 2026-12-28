@@ -52,6 +52,11 @@ public sealed class RadioClient : IRadioControl
 {
     public const string TaskName = "XiatiaoAirDrop-Radio";
     public int ReceiverPort { get; private set; } = ReceiverPorts.Preferred;
+    // A timeout hint only. The elevated host independently selects and verifies
+    // the package. A multi-radio stop can span a firmware reset and several
+    // driver / firewall probes. An early reply still completes immediately.
+    TimeSpan IRadioControl.StopReplyTimeout => TimeSpan.FromSeconds(
+        File.Exists(Path.Combine(AppContext.BaseDirectory, "runtime", "nekodrop-radio.exe")) ? 180 : 30);
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
     private NamedPipeClientStream? _pipe;

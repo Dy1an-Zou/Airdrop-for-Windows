@@ -32,7 +32,7 @@ internal sealed class ReceiverProcess : IDisposable
         using var made = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(365));
         File.WriteAllText(key, pair.ExportPkcs8PrivateKeyPem()); File.WriteAllText(cert, made.ExportCertificatePem());
     }
-    public void Start(string name, string folder, string? dataRoot = null, bool loopback = false, int port = ReceiverPorts.Preferred)
+    public void Start(string name, string folder, string? dataRoot = null, bool loopback = false, int port = ReceiverPorts.Preferred, bool ask = false)
     {
         if (_process is not null) throw new InvalidOperationException("接收进程已启动");
         dataRoot ??= Store.Root; Directory.CreateDirectory(folder);
@@ -42,7 +42,7 @@ internal sealed class ReceiverProcess : IDisposable
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
           StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Path.Combine(root, "receiver") };
         foreach (var arg in new[] { "-B", "-u", Path.Combine(root, "receiver", "engine.py"), "--name=" + name, "--outdir=" + folder, "--keys", keys, "--iface", "awdl0", "--port", port.ToString() }) info.ArgumentList.Add(arg);
-        info.ArgumentList.Add("--auto-accept-offers");
+        info.ArgumentList.Add(ask ? "--ask-offers" : "--auto-accept-offers");
         if (loopback) info.ArgumentList.Add("--loopback");
         info.Environment["PYTHONUTF8"] = "1";
         _stopping = false;
@@ -89,14 +89,16 @@ internal sealed class ReceiverProcess : IDisposable
             if (line.StartsWith("XAT ", StringComparison.Ordinal)) log.WriteLine(line[4..]);
         }
     }
-    internal async Task<JsonElement> ChangeAsync(string field, string value)
+    internal Task<JsonElement> ChangeAsync(string field, string value) => ChangeSettingAsync(field, value);
+    internal Task<JsonElement> ChangeAskAsync(bool ask) => ChangeSettingAsync("ask", ask);
+    private async Task<JsonElement> ChangeSettingAsync(string field, object value)
     {
         var key = Guid.NewGuid().ToString("N");
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingSettings[key] = reply;
         try
         {
-            Send(new Dictionary<string,string> { ["do"] = "set", ["id"] = key, [field] = value });
+            Send(new Dictionary<string,object> { ["do"] = "set", ["id"] = key, [field] = value });
             return await reply.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         }
         finally { _pendingSettings.TryRemove(key, out _); }
@@ -116,13 +118,25 @@ internal sealed class ReceiverProcess : IDisposable
         {
             if (!process.HasExited)
             {
-                Send(new { @do = "quit" }); process.StandardInput.Close();
+                // A failed write or a closed control pipe does not prove that
+                // the engine has released its listener. Always wait for exit.
+                try { Send(new { @do = "quit" }); }
+                catch (Exception error) when (error is IOException or InvalidOperationException) { }
+                try { process.StandardInput.Close(); }
+                catch (Exception error) when (error is IOException or InvalidOperationException) { }
                 try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false); }
-                catch (TimeoutException) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync().ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    if (!process.HasExited) process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
             }
             if (_reader is not null) await _reader.ConfigureAwait(false);
         }
-        catch (Exception e) when (e is IOException or InvalidOperationException) { }
+        catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
+        {
+            if (!process.HasExited) throw new IOException("接收服务未确认退出", e);
+        }
         finally { process.Dispose(); _process = null; _reader = null; }
     }
     public void Dispose() { _stopping = true; try { _process?.StandardInput.Close(); } catch (IOException) { } }

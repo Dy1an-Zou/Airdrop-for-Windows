@@ -29,6 +29,10 @@ public sealed class ReceivedItem : Observable
     // History stays flat, including each original's own identity and byte count.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? LiveGroup { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SenderName { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? BatchId { get; set; }
     [System.Text.Json.Serialization.JsonIgnore] public ReceivedItem? LiveVideo { get; internal set; }
     [System.Text.Json.Serialization.JsonIgnore] public bool IsLivePhoto => LiveVideo != null;
     [System.Text.Json.Serialization.JsonIgnore] public string FileName => Path.GetFileName(FullPath);
@@ -40,7 +44,7 @@ public sealed class ReceivedItem : Observable
             return size >= 1048576 ? $"{size / 1048576d:0.#} MB" : $"{size / 1024d:0.#} KB";
         }
     }
-    [System.Text.Json.Serialization.JsonIgnore] public string TimeText => ReceivedAt.LocalDateTime.ToString(L.IsEnglish ? "MMM d, HH:mm" : "MM月dd日 HH:mm", L.Culture);
+    [System.Text.Json.Serialization.JsonIgnore] public string TimeText => GalleryHeaders.Timestamp(ReceivedAt);
     [System.Text.Json.Serialization.JsonIgnore] public bool Exists => File.Exists(FullPath) && (LiveVideo == null || File.Exists(LiveVideo.FullPath));
     [System.Text.Json.Serialization.JsonIgnore] public string Kind => Path.GetExtension(FullPath).TrimStart('.').ToUpperInvariant() is { Length: > 0 } ext ? ext : L.T("文件");
     [System.Text.Json.Serialization.JsonIgnore] public ImageSource? Thumbnail { get; private set; }
@@ -58,13 +62,13 @@ public sealed class ReceivedItem : Observable
     internal bool UnverifiedReceipt { get; init; }
     internal bool CanPreview => !UnverifiedReceipt && Path.GetExtension(FullPath).ToLowerInvariant() is
         ".jpg" or ".jpeg" or ".png" or ".bmp" or ".gif" or ".webp" or ".tif" or ".heic" or ".heif";
-    internal static BitmapImage? Decode(string path, string? identity)
+    internal static BitmapImage? Decode(string path, string? identity, int pixelWidth = 320)
     {
         try
         {
             using var source = FileIdentity.Open(path, identity, capture: string.IsNullOrEmpty(identity), allowDelete: true);
             var image = new BitmapImage(); image.BeginInit(); image.CacheOption = BitmapCacheOption.OnLoad;
-            image.DecodePixelWidth = 320; image.StreamSource = source; image.EndInit(); image.Freeze(); return image;
+            image.DecodePixelWidth = pixelWidth; image.StreamSource = source; image.EndInit(); image.Freeze(); return image;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or
             System.Runtime.InteropServices.COMException or InvalidOperationException or FormatException or OverflowException or
@@ -77,13 +81,13 @@ public sealed class ReceivedItem : Observable
     }
     public void LoadThumbnail() { if (CanPreview) SetThumbnail(Decode(FullPath, Identity)); }
 }
-public sealed class TransferItem : Observable
+public sealed partial class TransferItem : Observable
 {
     public string Id { get; init; } = "";
     private string _sender = "", _description = "", _progressText = "等待发送端传输…";
     public string Sender { get => _sender.Length == 0 ? L.T("附近设备") : _sender; init => _sender = value; }
     public int? FileCount { get; init; }
-    public string Description { get => FileCount is int count ? L.F("{0} 个文件", count) : _description.Length == 0 ? L.T("文件") : _description; init => _description = value; }
+    public string Description { get => LinkCount > 0 ? LinkDescription : FileCount is int count ? L.F("{0} 个文件", count) : _description.Length == 0 ? L.T("文件") : _description; init => _description = value; }
     internal string SourceDescription => FileCount is int count ? $"{count} 个文件" : _description;
     public double Progress { get; private set; }
     public string ProgressText => L.T(_progressText);
@@ -104,9 +108,28 @@ internal sealed class Preferences
     public string Name { get; set; } = "Airdrop for Windows";
     public string Folder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "Airdrop for Windows");
     public bool Enabled { get; set; } = true;
+    public bool AskBeforeReceiving { get; set; } = true;
     public bool AutoStart { get; set; } = true;
     public string Language { get; set; } = "zh-CN";
+    [System.Text.Json.Serialization.JsonConverter(typeof(AppThemeConverter))]
+    public AppTheme Theme { get; set; } = AppTheme.System;
 }
+
+// Ignore an unfamiliar cosmetic preference without discarding the rest of the profile.
+internal sealed class AppThemeConverter : System.Text.Json.Serialization.JsonConverter<AppTheme>
+{
+    public override AppTheme Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+            return reader.GetString() switch { "light" => AppTheme.Light, "dark" => AppTheme.Dark, _ => AppTheme.System };
+        reader.Skip();
+        return AppTheme.System;
+    }
+
+    public override void Write(Utf8JsonWriter writer, AppTheme value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value switch { AppTheme.Light => "light", AppTheme.Dark => "dark", _ => "system" });
+}
+
 internal static class Store
 {
     public static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XiatiaoAirDrop");
@@ -132,6 +155,10 @@ internal static class Store
             var value = json.Deserialize<Preferences>();
             if (value is null || !ValidName(value.Name) || string.IsNullOrEmpty(value.Folder) ||
                 !Path.IsPathFullyQualified(value.Folder) || value.Folder.Contains('\0')) throw new JsonException();
+            // Older versions always accepted offers when enabled. A fresh profile
+            // starts in Ask, and a disabled profile never starts a receiver.
+            if (!json.TryGetProperty(nameof(Preferences.AskBeforeReceiving), out _))
+                value.AskBeforeReceiving = !value.Enabled;
             return value;
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)

@@ -1,31 +1,21 @@
 // SPDX-License-Identifier: MIT
-using System;
-using System.Collections.Specialized;
 using System.Windows;
+using System.Windows.Input;
 
 namespace Winawdl.Xiatiao;
 
+// The standalone preview and the main window render exactly the same sender.
 public partial class SendWindow : Window
 {
-    private readonly SenderController _sender;
-
     internal SendWindow(SenderController sender)
     {
-        _sender = sender;
         InitializeComponent();
         DataContext = sender;
         FileDropInput.Attach(this, sender);
-        _sender.Files.CollectionChanged += FilesChanged;
-        L.Changed += LanguageChanged;
-        Closed += (_, _) =>
-        {
-            _sender.Files.CollectionChanged -= FilesChanged;
-            L.Changed -= LanguageChanged;
-        };
-        RefreshFileCount();
+        Surface.Initialize(sender);
+        Surface.Open();
+        Surface.Dismissed += (_, _) => Close();
+        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) e.Handled = Surface.Dismiss(); };
+        Closed += (_, _) => Surface.Detach();
     }
-
-    private void FilesChanged(object? sender, NotifyCollectionChangedEventArgs e) => RefreshFileCount();
-    private void LanguageChanged(object? sender, EventArgs e) => RefreshFileCount();
-    private void RefreshFileCount() => OutgoingFileCount.Text = L.F(" · {0} 个文件", _sender.Files.Count);
 }

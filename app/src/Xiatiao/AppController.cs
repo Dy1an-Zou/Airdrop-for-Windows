@@ -13,21 +13,58 @@ namespace Winawdl.Xiatiao;
 internal interface IRadioControl : IDisposable
 {
     int ReceiverPort => ReceiverPorts.Preferred;
+    TimeSpan StopReplyTimeout => TimeSpan.FromSeconds(30);
     event Action<string, string>? StateChanged;
     Task StartAsync();
     Task StopAsync();
 }
 
-public sealed class AppController : Observable, IDisposable
+internal interface ILoginStartup
+{
+    bool Enabled { get; set; }
+}
+
+internal sealed class WindowsLoginStartup : ILoginStartup
+{
+    private const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string Entry = "XiatiaoAirDrop";
+    public bool Enabled
+    {
+        get
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(Run);
+            return key?.GetValue(Entry) is string;
+        }
+        set
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(Run);
+            if (value) key.SetValue(Entry, "\"" + Path.Combine(AppContext.BaseDirectory, "XiatiaoAirDrop.exe") + "\" --hidden");
+            else key.DeleteValue(Entry, false);
+        }
+    }
+}
+
+public sealed partial class AppController : Observable, IDisposable
 {
     private readonly Dispatcher _ui;
     private readonly string _data;
     private readonly bool _preview;
+    internal string? WindowStateFile => _preview ? null : Path.Combine(_data, "window-state.json");
+    public string DiscoveryText => _enabled && (Sender.IsReady || _preview) && !IsBusy
+        ? L.T("附近设备可以找到") : StatusText;
+    public bool Discoverable => _enabled && (Sender.IsReady || _preview) && !IsBusy;
+    public string FolderName => Path.GetFileName(Path.TrimEndingDirectorySeparator(SaveFolder)) is { Length: > 0 } name ? name : SaveFolder;
     private readonly Preferences _settings;
     private readonly Store.HistoryTarget _history;
-    private bool _damagedSettings, _changingSettings, _firstRun;
+    private bool _damagedSettings, _firstRun;
+    private readonly ILoginStartup _startup;
+    private Task _settingsTail = Task.CompletedTask;
+    private string? _requestedName;
+    internal string EditingName => _requestedName ?? DeviceName;
     private readonly IRadioControl _radio;
     private ReceiverProcess? _receiver;
+    private ReceiverProcess? _drainingReceiver;
+    private TaskCompletionSource? _fileOperation;
     private readonly HashSet<string> _receiveFolders = new(StringComparer.OrdinalIgnoreCase);
     private bool _enabled, _busy, _disposed, _faultCleanup, _shuttingDown, _detailIsLiteral;
     private bool _receiverWasReady, _automaticRetryUsed;
@@ -44,6 +81,7 @@ public sealed class AppController : Observable, IDisposable
     public event Action<string, string>? Notification;
     public event Action? ReceiveAccepted;
     public event Action? FilesReceived;
+    internal event Action<IReadOnlyList<ReceivedItem>>? Receipt;
     public ObservableCollection<ReceivedItem> Files { get; }
     private int? _liveCount;
     private int LiveCount => _liveCount ??= Files.Count(f => f.IsLivePhoto);
@@ -51,6 +89,23 @@ public sealed class AppController : Observable, IDisposable
     public SenderController Sender { get; }
     public string DeviceName { get => _name; set { _name = value; Changed(); } }
     public string SaveFolder => _settings.Folder;
+    internal AppTheme Theme => _settings.Theme;
+    internal bool TrySetTheme(AppTheme mode)
+    {
+        if (!Enum.IsDefined(mode)) return false;
+        if (mode == Theme) return true;
+        var previous = Theme;
+        _settings.Theme = mode;
+        try { Save(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            _settings.Theme = previous;
+            ReportFileError("主题未能保存，已保留原来的选择。");
+            return false;
+        }
+        DesktopTheme.Select(mode);
+        return true;
+    }
     public LanguageOption[] LanguageOptions => L.Options;
     public string Language
     {
@@ -65,27 +120,41 @@ public sealed class AppController : Observable, IDisposable
             { _settings.Language = previous; Error("语言设置未保存：" + error.Message); Changed(); }
         }
     }
+    private const string StartupSaveFailure = "自启动设置未保存：";
     public bool AutoStart
     {
         get => _settings.AutoStart;
         set
         {
             if (_settings.AutoStart == value) return;
+            var previous = AutoStart;
+            var saved = false;
             try
             {
-                if (!_preview)
-                {
-                    using var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-                    if (value) run.SetValue("XiatiaoAirDrop", "\"" + Path.Combine(AppContext.BaseDirectory, "XiatiaoAirDrop.exe") + "\" --hidden");
-                    else run.DeleteValue("XiatiaoAirDrop", false);
-                }
-                _settings.AutoStart = value; Save(); Changed();
+                // Never touch Windows if the preference cannot be committed.
+                _settings.AutoStart = value;
+                Save();
+                saved = true;
+                if (!_preview) _startup.Enabled = value;
+                if (_error.StartsWith(StartupSaveFailure, StringComparison.Ordinal)) ClearError();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { Error("自启动设置未保存：" + e.Message); Changed(); }
+            catch (Exception e) when (StartupError(e))
+            {
+                _settings.AutoStart = previous;
+                if (saved)
+                {
+                    try { Save(); }
+                    catch (Exception restore) when (StartupError(restore))
+                    { Trace.TraceWarning("Startup preference rollback: {0}", restore.Message); }
+                }
+                Error(StartupSaveFailure + e.Message);
+            }
+            Changed();
         }
     }
+    private static bool StartupError(Exception e) => e is IOException or UnauthorizedAccessException or System.Security.SecurityException;
     public bool IsEnabled { get => _enabled; set { if ((!_busy || !value) && value != _enabled) _ = SetEnabledAsync(value); } }
-    public bool IsBusy => _busy;
+    public bool IsBusy => _busy || _modeBeforeChange.HasValue;
     public string StatusText => L.T(_status);
     private int _channel;
     private bool _automatic;
@@ -105,7 +174,8 @@ public sealed class AppController : Observable, IDisposable
         Changed(nameof(ChannelText));
         RecordState();
     }
-    public string StatusDetail => _detailIsLiteral ? _detail : L.T(_detail);
+    public string StatusDetail => _enabled && _modeBeforeChange.HasValue ? L.T("正在切换接收方式…") :
+        _detailIsLiteral ? _detail : L.T(_detail);
     public string ErrorText
     {
         get
@@ -130,8 +200,9 @@ public sealed class AppController : Observable, IDisposable
     public ICommand OpenNoticesCommand { get; }
 
     public AppController(bool preview = false, string? dataRoot = null) : this(preview, dataRoot, new RadioClient()) { }
-    internal AppController(bool preview, string? dataRoot, IRadioControl radio)
+    internal AppController(bool preview, string? dataRoot, IRadioControl radio, ILoginStartup? startup = null)
     {
+        _startup = startup ?? new WindowsLoginStartup();
         _ui = Dispatcher.CurrentDispatcher; _preview = preview; _data = dataRoot ?? Store.Root; _radio = radio;
         _fileErrorTimer = new DispatcherTimer(DispatcherPriority.Background, _ui) { Interval = TimeSpan.FromSeconds(8) };
         _fileErrorTimer.Tick += (_, _) => ClearTransientFileError();
@@ -143,7 +214,11 @@ public sealed class AppController : Observable, IDisposable
         });
         _settings = preview ? new() : Store.LoadPreferences(_data, out _damagedSettings, out _firstRun);
         _settings.Language = L.Normalize(_settings.Language);
-        if (!preview) L.SetLanguage(_settings.Language);
+        if (!preview)
+        {
+            L.SetLanguage(_settings.Language);
+            DesktopTheme.Select(_settings.Theme);
+        }
         else _settings.Language = L.Language;
         _name = _settings.Name;
         Sender = new SenderController(command =>
@@ -155,8 +230,7 @@ public sealed class AppController : Observable, IDisposable
         Sender.PropertyChanged += (_, args) => { if (args.PropertyName is nameof(SenderController.StatusText) or nameof(SenderController.IsSending)) RecordState(); };
         if (!preview)
         {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            _settings.AutoStart = key?.GetValue("XiatiaoAirDrop") is string;
+            _settings.AutoStart = _startup.Enabled;
             var rows = Store.LoadHistory(_data, out _history, out var damagedHistory);
             Files = new(LivePhotos.Group(rows));
             if (damagedHistory)
@@ -167,6 +241,17 @@ public sealed class AppController : Observable, IDisposable
         }
         else Files = new();
         Files.CollectionChanged += (_, _) => _liveCount = null;
+        PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SaveFolder)) Changed(nameof(FolderName));
+            if (e.PropertyName is nameof(IsBusy) or nameof(IsEnabled) or nameof(StatusText))
+            { Changed(nameof(DiscoveryText)); Changed(nameof(Discoverable)); }
+        };
+        Sender.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SenderController.IsReady))
+            { Changed(nameof(DiscoveryText)); Changed(nameof(Discoverable)); }
+        };
         SaveNameCommand = new ActionCommand(_ => Protect(SaveName));
         BrowseFolderCommand = new ActionCommand(_ => Protect(BrowseFolder));
         OpenFolderCommand = new ActionCommand(_ => FileAction(() => { Directory.CreateDirectory(SaveFolder); Open(SaveFolder); }));
@@ -193,6 +278,7 @@ public sealed class AppController : Observable, IDisposable
         }
         _ = SetEnabledAsync(true);
     }
+    private const string OffSaveWarning = "关闭偏好未能保存。正在停止接收，下次启动时可能仍会开启。";
     private void Save()
     {
         if (_preview) return;
@@ -206,6 +292,12 @@ public sealed class AppController : Observable, IDisposable
         }
         Store.Write(path, _settings);
         _damagedSettings = _firstRun = false;
+        if (_offSavePending)
+        {
+            _offSavePending = false;
+            if (_error == OffSaveWarning) ClearError();
+            NotifyMode();
+        }
     }
     private void SaveHistory(ReceivedItem[] records)
     {
@@ -261,7 +353,8 @@ public sealed class AppController : Observable, IDisposable
         if (done.Count == 0) return true;
         static ReceivedItem Single(ReceivedItem item) => new()
         {
-            FullPath = item.FullPath, ReceivedAt = item.ReceivedAt, Identity = item.Identity, Bytes = item.Bytes
+            FullPath = item.FullPath, ReceivedAt = item.ReceivedAt, Identity = item.Identity, Bytes = item.Bytes,
+            SenderName = item.SenderName, BatchId = item.BatchId
         };
         var survivors = new Dictionary<ReceivedItem, ReceivedItem?>();
         foreach (var row in Files)
@@ -342,14 +435,39 @@ public sealed class AppController : Observable, IDisposable
             StringComparison.OrdinalIgnoreCase);
     }
 
-    internal async Task ApplySettingAsync(string field, string value)
+    internal Task ApplySettingAsync(string field, string value)
     {
-        if (_changingSettings || _busy || _shuttingDown) { Error("请等待上一次设置生效。"); return; }
+        if (field == "name")
+        {
+            if (_requestedName == value) return _settingsTail;
+            _requestedName = value;
+        }
+        return _settingsTail = ApplyAfterAsync(_settingsTail, field, value);
+    }
+
+    private async Task ApplyAfterAsync(Task previous, string field, string value)
+    {
+        await previous;
+        // A panel can close or reopen while the engine is acknowledging a
+        // name. The latest edit belongs to the application, not to the panel.
+        if (field == "name" && _requestedName != value) return;
+        try
+        {
+            if (IsBusy || _shuttingDown || _disposed) { Error("请等待上一次设置生效。"); return; }
+            await CommitSettingAsync(field, value);
+        }
+        finally
+        {
+            if (field == "name" && _requestedName == value) _requestedName = null;
+        }
+    }
+
+    private async Task CommitSettingAsync(string field, string value)
+    {
         var name = field == "name";
         var before = name ? _settings.Name : _settings.Folder;
         var process = _receiver;
         var mayHaveChanged = false;
-        _changingSettings = true;
         try
         {
             if (name && !Store.ValidName(value)) throw new IOException("名称请使用 1–63 个 UTF-8 字节，不能包含路径符号或控制字符。");
@@ -390,7 +508,6 @@ public sealed class AppController : Observable, IDisposable
             }
             if (!_disposed) Error(error is TimeoutException ? "接收服务未确认设置，已取消本次修改。" : error.Message);
         }
-        finally { _changingSettings = false; }
     }
 
     private void BrowseFolder()
@@ -425,37 +542,53 @@ public sealed class AppController : Observable, IDisposable
         }
     }
     private static void Open(string path) => Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-    public async Task SetEnabledAsync(bool enabled)
+    public Task SetEnabledAsync(bool enabled) => SetPowerAsync(enabled, _settings.AskBeforeReceiving);
+    private async Task SetPowerAsync(bool enabled, bool ask)
     {
-        if ((_busy && enabled) || _disposed || _shuttingDown) return;
+        if ((IsBusy && enabled) || _disposed || _shuttingDown) return;
         var intent = ++_intentVersion;
+        if (!enabled) { _modeBeforeChange = null; WithdrawInvitations(); }
         _enabled = enabled; _busy = true; _recovering = false; _receiverWasReady = false; NotifyState();
         SetChannel(null);
         try
         {
-            if (_settings.Enabled != enabled)
+            if (_settings.Enabled != enabled || _settings.AskBeforeReceiving != ask || _offSavePending)
             {
                 var previous = _settings.Enabled;
-                try { _settings.Enabled = enabled; Save(); }
+                var previousAsk = _settings.AskBeforeReceiving;
+                try { _settings.Enabled = enabled; _settings.AskBeforeReceiving = ask; Save(); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
-                    if (enabled) { _settings.Enabled = previous; throw; }
-                    Error("关闭偏好未能保存。正在停止接收，下次启动时可能仍会开启。");
+                    if (enabled) { _settings.Enabled = previous; _settings.AskBeforeReceiving = previousAsk; throw; }
+                    _offSavePending = true;
+                    Error(OffSaveWarning);
                 }
             }
-            if (_preview) { _busy = false; Status(enabled ? "接收已开启" : "AirDrop 已关闭", "预览模式"); NotifyState(); return; }
+            if (_preview)
+            {
+                if (!enabled) Pending.Clear();
+                _busy = false;
+                Status(enabled ? "AirDrop 已开启" : "AirDrop 已关闭", enabled ? ReceiveDetail : "停止设备发现和文件收发。");
+                NotifyState(); return;
+            }
             if (enabled)
             {
                 // Finish the previous STOP before submitting a new START on the same connection.
                 if (_stopping is { IsCompleted: false } previous) await previous;
                 if (intent != _intentVersion || !_enabled || _shuttingDown || _disposed) return;
                 _automaticRetryUsed = false; _faultCleanup = false; ClearError();
-                Status("正在开启…", "正在准备无线连接和接收服务。"); await _radio.StartAsync();
+                Status("正在开启…", "正在准备无线连接和接收服务。"); NotifyState(); await _radio.StartAsync();
             }
             else
             {
                 Status("正在关闭…", "正在结束文件传输并关闭无线连接。"); Sender.SetReady(false);
-                await StopReceiverAndRadioAsync();
+                if (await StopReceiverAndRadioAsync() && intent == _intentVersion && !_enabled && _busy)
+                {
+                    // A shared stop may already have delivered its last radio event.
+                    _busy = false;
+                    Status("AirDrop 已关闭", "停止设备发现和文件收发。");
+                    NotifyState();
+                }
             }
         }
         catch (Exception e) { RadioFault(e.Message); }
@@ -477,11 +610,8 @@ public sealed class AppController : Observable, IDisposable
             {
                 if (_receiver is null)
                 {
-                    var receiver = new ReceiverProcess(); _receiver = receiver;
-                    receiver.Event += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) HandleEvent(message); });
-                    receiver.Failed += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) RadioFault(message); });
-                    _receiveFolders.Clear(); _receiveFolders.Add(Path.GetFullPath(SaveFolder));
-                    receiver.Start(_settings.Name, SaveFolder, _data, port: _radio.ReceiverPort);
+                    var receiver = AttachReceiver();
+                    receiver.Start(_settings.Name, SaveFolder, _data, port: _radio.ReceiverPort, ask: _settings.AskBeforeReceiving);
                     Status("正在开启…", "无线连接已就绪，正在启动接收服务。");
                 }
             }
@@ -506,6 +636,29 @@ public sealed class AppController : Observable, IDisposable
         {
             _busy = true; Status(state == "starting" ? "正在开启…" : "正在关闭…", detail); NotifyState();
         }
+    }
+    internal ReceiverProcess AttachReceiver()
+    {
+        if (!_enabled || _receiver is not null || _disposed || _shuttingDown || _faultCleanup || _preview)
+            throw new InvalidOperationException("接收服务未就绪");
+        var receiver = new ReceiverProcess();
+        _receiver = receiver;
+        receiver.Event += message => Dispatch(() =>
+        {
+            if (ReferenceEquals(_receiver, receiver)) HandleEvent(message);
+            else if (ReferenceEquals(_drainingReceiver, receiver))
+            {
+                // Keep the original offer for a completed automatic transfer.
+                // Never reactivate discovery or consent while turning off.
+                var kind = Text(message, "event");
+                if (kind is "stored" or "link_failed" ||
+                    (kind == "asked" && message.TryGetProperty("waits", out var waits) && waits.ValueKind == JsonValueKind.False))
+                    HandleEvent(message);
+            }
+        });
+        receiver.Failed += message => Dispatch(() => { if (ReferenceEquals(_receiver, receiver)) RadioFault(message); });
+        _receiveFolders.Clear(); _receiveFolders.Add(Path.GetFullPath(SaveFolder));
+        return receiver;
     }
     private async Task RecoverConnectionAsync(int intent)
     {
@@ -551,12 +704,28 @@ public sealed class AppController : Observable, IDisposable
         var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            if (_receiver is { } receiver) { _receiver = null; await receiver.StopAsync(); }
+            WithdrawInvitations();
+            bool receiverStopped = true;
+            if (_receiver is { } receiver)
+            {
+                _drainingReceiver = receiver;
+                _receiver = null;
+                try { await receiver.StopAsync(); }
+                catch (IOException) { receiverStopped = false; }
+                finally
+                {
+                    // StopAsync joins the stdout reader. Wait behind its last
+                    // queued Normal-priority message even on a synchronous stop.
+                    await _ui.InvokeAsync(() => _drainingReceiver = null, DispatcherPriority.Normal);
+                }
+            }
             Pending.Clear();
             var timeout = TimeSpan.FromSeconds(30);
             _radioStopped = stopped;
             await _radio.StopAsync().WaitAsync(timeout);
-            return await stopped.Task.WaitAsync(timeout);
+            var radioStopped = await stopped.Task.WaitAsync(_radio.StopReplyTimeout);
+            if (!receiverStopped) RadioFault("接收服务未确认退出", requestCleanup: false);
+            return receiverStopped && radioStopped;
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException)
         {
@@ -578,27 +747,32 @@ public sealed class AppController : Observable, IDisposable
             Sender.HandleEvent(message);
             switch (type)
             {
+                case "ready":
+                    if (_receiver is not null && _enabled && (!message.TryGetProperty("ask", out var policy) ||
+                        policy.ValueKind != (_settings.AskBeforeReceiving ? JsonValueKind.True : JsonValueKind.False)))
+                        RadioFault("接收服务没有确认新设置，已暂停接收。请重新选择接收方式。");
+                    break;
                 case "receiving":
                     if (!_enabled || _faultCleanup || _shuttingDown) break;
                     if (message.GetProperty("on").GetBoolean())
                     {
                         _receiverWasReady = true;
                         if (_recovering) { _recovering = false; ClearError(); }
-                        _busy = false; Sender.SetReady(true); Status("AirDrop 已开启", "附近设备可以向「" + _settings.Name + "」发送文件，也可点击“发送文件”。"); NotifyState();
+                        _busy = false; Sender.SetReady(true); Status("AirDrop 已开启", ReceiveDetail); NotifyState();
                     }
                     else { Sender.SetReady(false); Status("等待无线连接", Text(message, "reason")); }
                     break;
                 case "asked":
                     if (id.Length == 0 || item is not null) break;
-                    var files = message.TryGetProperty("files", out var list) ? list.EnumerateArray().Select(x => Text(x, "name")).ToArray() : Array.Empty<string>();
-                    var incoming = new TransferItem { Id = id, Sender = Text(message, "sender"), Description = files.Length == 1 ? files[0] : "", FileCount = files.Length == 1 ? null : files.Length };
-                    Pending.Add(incoming); break;
+                    AddIncoming(id, message); break;
                 case "answered":
                     if (item is null) break;
+                    EndInvitation(item);
                     if (Text(message, "how") == "accepted")
                     {
                         if (item.IsTransferring) break;
                         item.Update("等待发送端传输…", transferring: true);
+                        InvitationsChanged?.Invoke();
                         ReceiveAccepted?.Invoke();
                     }
                     else { Pending.Remove(item); FinishReceive("本次请求已结束。"); }
@@ -611,7 +785,7 @@ public sealed class AppController : Observable, IDisposable
                 case "stored":
                     if (item is null) break;
                     Pending.Remove(item);
-                    HandleStored(message);
+                    HandleStored(message, item);
                     break;
                 case "log_unavailable":
                     ReportFileError("诊断日志暂时无法写入，文件收发仍将继续。");
@@ -624,25 +798,31 @@ public sealed class AppController : Observable, IDisposable
                     Pending.Remove(item);
                     var saved = message.GetProperty("names").GetArrayLength();
                     var count = message.GetProperty("total").GetInt32();
-                    if (saved != 0 && !HandleStored(message, partial: true)) break;
+                    if (saved != 0 && !HandleStored(message, item, partial: true)) break;
                     if (saved == 0) FinishReceive("本次请求已结束。");
                     ReportFileError("已保存 {0}/{1} 个网页链接。请检查储存位置。", saved, count);
                     break;
                 case "lost":
                     if (item is null) break;
+                    EndInvitation(item);
                     Pending.Remove(item);
                     FinishReceive("本次请求已结束。");
-                    ReportFileError("本次传输中断：{0}", Text(message, "reason"));
+                    if (Text(message, "reason") == "incomplete offer")
+                        ReportFileError("收到的文件与投送清单不符，本批未保存。请让对方重新发送。", Array.Empty<object>());
+                    else if (Text(message, "reason") is not ("policy changed" or "link changed"))
+                        ReportFileError("本次传输中断：{0}", Text(message, "reason"));
                     break;
                 case "fatal": case "error": Error("接收服务：" + Text(message, "detail", Text(message, "reason"))); break;
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or KeyNotFoundException) { Error(e.Message); }
     }
-    private bool HandleStored(JsonElement message, bool partial = false)
+    private bool HandleStored(JsonElement message, TransferItem source, bool partial = false)
     {
         // Validate the entire batch before changing history or announcing a receipt.
         var records = new List<ReceivedItem>();
+        var batch = Guid.NewGuid().ToString("N");
+        var received = DateTimeOffset.Now;
         try
         {
             var folder = Path.GetFullPath(Text(message, "folder"));
@@ -658,7 +838,8 @@ public sealed class AppController : Observable, IDisposable
                 // Never upgrade a later occupant of this path to a trusted receipt.
                 var stamp = stamped && stamps[records.Count].ValueKind == JsonValueKind.String
                     ? stamps[records.Count].GetString() : null;
-                var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = DateTimeOffset.Now,
+                var record = new ReceivedItem { FullPath = path, Bytes = file.Length, ReceivedAt = received,
+                    SenderName = source.Sender, BatchId = batch,
                     Identity = stamp, UnverifiedReceipt = string.IsNullOrEmpty(stamp) };
                 records.Add(record);
             }
@@ -683,13 +864,15 @@ public sealed class AppController : Observable, IDisposable
         ClearTransientFileError();
         FinishReceive(partial ? "本次请求已结束。" : "文件已收到，可以继续发送。");
         FilesReceived?.Invoke();
+        Receipt?.Invoke(rows);
         return true;
     }
     private void FinishReceive(string detail)
     {
         if (!_enabled || _shuttingDown || _faultCleanup || _recovering) return;
         var next = Pending.FirstOrDefault(transfer => transfer.IsTransferring);
-        if (next is null) Status("接收已开启", detail);
+        if (next is null && Invitation is not null) Status("等待你确认", "请在 30 秒内选择，超时将拒绝。");
+        else if (next is null) Status("接收已开启", detail);
         else Status("正在接收文件", next.SourceDescription, detailIsLiteral: next.FileCount is null);
     }
     private static string Text(JsonElement message, string key, string fallback = "") => message.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? fallback : fallback;
@@ -707,11 +890,12 @@ public sealed class AppController : Observable, IDisposable
         if (detailChanged) Changed(nameof(StatusDetail));
         RecordState();
     }
-    private void NotifyState() { Changed(nameof(IsEnabled)); Changed(nameof(IsBusy)); RecordState(); }
+    private void NotifyState() { Changed(nameof(IsEnabled)); Changed(nameof(IsBusy)); NotifyMode(); RecordState(); }
     private void Notify(string title, string detail) => Notification?.Invoke(L.T(title), L.T(detail));
     private void LanguageChanged(object? sender, EventArgs args)
     {
         Changed(nameof(Language)); Changed(nameof(StatusText)); Changed(nameof(StatusDetail)); Changed(nameof(ErrorText)); Changed(nameof(FileCountText));
+        Changed(nameof(EmptyHint));
         Changed(nameof(ChannelText));
         foreach (var file in Files) file.RefreshLanguage();
         foreach (var item in Pending) item.RefreshLanguage();
@@ -719,13 +903,13 @@ public sealed class AppController : Observable, IDisposable
     }
     // Progress belongs to the transfer items. Publish the diagnostic file only
     // when one of its fields changes; a failed write must remain retryable.
-    private readonly record struct RuntimeState(bool Enabled, bool Busy, string Status, string Detail, string Error,
+    private readonly record struct RuntimeState(bool Enabled, bool Busy, ReceiveMode Mode, string Status, string Detail, string Error,
         bool Sending, string SendStatus, int Channel, bool Automatic, int LivePhotos);
     private RuntimeState? _written;
     private void RecordState()
     {
         if (_preview) return;
-        var state = new RuntimeState(_enabled, _busy, _status, _detail, ErrorText, Sender.IsSending,
+        var state = new RuntimeState(_enabled, IsBusy, Mode, _status, _detail, ErrorText, Sender.IsSending,
             Sender.StatusText, _channel, _automatic, LiveCount);
         if (_written == state) return;
         try
@@ -733,6 +917,7 @@ public sealed class AppController : Observable, IDisposable
             Store.Write(Path.Combine(_data, "runtime-state.json"), new
             {
                 updatedUtc = DateTimeOffset.UtcNow, enabled = state.Enabled, busy = state.Busy,
+                receiveMode = state.Mode.ToString().ToLowerInvariant(),
                 status = state.Status, detail = state.Detail, error = state.Error, processId = Environment.ProcessId,
                 sending = state.Sending, sendStatus = state.SendStatus, channel = state.Channel,
                 autoChannel = state.Automatic, livePhotos = state.LivePhotos
@@ -745,7 +930,7 @@ public sealed class AppController : Observable, IDisposable
     {
         _settings.Name = DeviceName = "Airdrop for Windows";
         _settings.Folder = @"C:\Users\You\Downloads\AirDrop";
-        _enabled = true; Status("AirDrop 已开启", "附近设备可以向「Airdrop for Windows」发送文件，也可点击“发送文件”。"); NotifyState();
+        _enabled = true; Status("AirDrop 已开启", ReceiveDetail); NotifyState();
         if (filled)
         {
             var incoming = new TransferItem { Id = "preview", Sender = L.IsEnglish ? "My iPhone" : "我的 iPhone", Description = L.IsEnglish ? "Weekend walk.jpg" : "周末散步的照片.jpg" }; Pending.Add(incoming);
@@ -757,11 +942,31 @@ public sealed class AppController : Observable, IDisposable
             Changed(nameof(FileCountText));
         }
     }
+    internal bool FileOperationBusy => _fileOperation is not null || _shuttingDown || _disposed;
+    internal bool BeginFileOperation()
+    {
+        if (FileOperationBusy) return false;
+        _fileOperation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return true;
+    }
+    internal void EndFileOperation()
+    {
+        var operation = _fileOperation;
+        _fileOperation = null;
+        operation?.TrySetResult();
+    }
+
     public async Task<bool> ShutdownAsync()
     {
+        // The worker is only part of the operation. Wait until the UI has
+        // committed history or reported any partial result before exiting.
+        while (_fileOperation is not null || !_settingsTail.IsCompleted)
+            await (_fileOperation?.Task ?? _settingsTail);
         if (_disposed) throw new ObjectDisposedException(nameof(AppController));
-        if (Sender.IsSending || Pending.Count != 0) throw new InvalidOperationException("请等当前文件传输结束后再退出。");
+        if (Sender.IsSending || Pending.Any(item => !item.AwaitingDecision))
+            throw new InvalidOperationException("请等当前文件传输结束后再退出。");
         _shuttingDown = true;
+        WithdrawInvitations();
         _intentVersion++;
         _enabled = false; _busy = true; Sender.SetReady(false); NotifyState();
         try { return _preview || await StopReceiverAndRadioAsync(); }

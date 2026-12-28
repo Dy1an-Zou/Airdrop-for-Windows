@@ -3,6 +3,7 @@
 """AirDrop receiver for Windows: announces this computer on the AWDL adapter
 and serves /Discover, /Ask and /Upload there. Nothing received is opened."""
 import argparse
+import contextlib
 import errno
 import json
 import logging
@@ -80,6 +81,10 @@ class Watcher:
         """An upload begins, on a connection whose ask got `accepted` (None
         without one). Returns what the calls below are given, or None to
         refuse the upload. `total` is the sender's byte count, if it gave one."""
+        return True
+
+    def links_started(self, accepted):
+        """Claim a link offer before the first shortcut is written."""
         return True
 
     def upload_progress(self, token, done):
@@ -213,17 +218,21 @@ class Handler(BaseHTTPRequestHandler):
     def sender_left(self):
         """Whether the sender has closed this connection. Only asked while it
         is owed an answer and so has nothing to send."""
-        if not select.select([self.request], [], [], 0)[0]:
-            return False
-        self.request.settimeout(0)
+        try:
+            if not select.select([self.request], [], [], 0)[0]:
+                return False
+            self.request.settimeout(0)
+        except (OSError, ValueError):
+            return True
         try:
             return not self.rfile.peek(1)
         except (ssl.SSLWantReadError, BlockingIOError):
             return False
-        except OSError:
+        except (OSError, ValueError):
             return True
         finally:
-            self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
+            with contextlib.suppress(OSError, ValueError):
+                self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
 
     def setup(self):
         self.request.settimeout(transfer.READ_IDLE_TIMEOUT_SECONDS)
@@ -295,17 +304,23 @@ class Handler(BaseHTTPRequestHandler):
         }, fmt=plistlib.FMT_BINARY)
 
     def handle_ask(self, body):
+        self.accepted = None
         try:
             ask = plistlib.loads(body)
         except Exception as error:
             logging.error('ask: undecodable %d-byte body', len(body))
             ask = {}
+        if (not isinstance(ask, dict) or not isinstance(ask.get('Files', []), list)
+                or not isinstance(ask.get('Items', []), list)
+                or not isinstance(ask.get('TransferType', {}), (dict, list, str))):
+            self.reject(422, 'invalid offer')
+            return
         logging.debug('ask: %s', transfer.outline(ask))
         files = ask.get('Files') or []
         items = ask.get('Items') or []
         kinds = ask.get('TransferType') or {}
         logging.info('offer: %d files, %d items', len(files), len(items))
-        if len(items) > transfer.MAX_ARCHIVE_MEMBERS:
+        if max(len(items), len(files)) > transfer.MAX_ARCHIVE_MEMBERS:
             self.reject(413, f'Ask exceeds {transfer.MAX_ARCHIVE_MEMBERS}-item limit')
             return
         web = [item for item in items if transfer.is_web_link(item)] if 'links' in kinds else []
@@ -328,6 +343,9 @@ class Handler(BaseHTTPRequestHandler):
         # the Ask is the transfer. It is stored and never opened.
         if web:
             token, self.accepted = self.accepted, None
+            if not watcher.links_started(token):
+                self.reject(DECLINED_STATUS, 'link offer no longer active')
+                return
             folder = self.server.settings.dest
             links = []
             try:
@@ -409,9 +427,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             extractor = transfer.StreamExtractor(
                 destination, budget.byte_limit,
+                offered=getattr(token, 'offered', ()),
                 on_progress=lambda done: watcher.upload_progress(token, done))
             written, ended = self.receive_archive(extractor, budget, plan, deadline, tid)
             logging.info('stored %d files', len(written))
+        except transfer.IncompleteOffer:
+            refused = 422, 'incomplete offer'
         except TimeoutError as error:
             expected = plan[1] if plan else None
             refused = 408, f'upload {tid}: {deadline.stall_report(error, expected)}'

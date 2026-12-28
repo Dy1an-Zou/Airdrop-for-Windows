@@ -4,7 +4,10 @@ Copyright (c) 2026 Dy1an-Zou for the Airdrop for Windows desktop integration.
 Upstream copyrights and file-level notices remain with their respective authors.
 
 Component licensing:
-- app/src/Xiatiao and app/scripts: MIT; see app/licenses/Xiatiao-MIT.txt.
+- Desktop and Explorer integration code in app/src/Xiatiao, app/scripts and
+  app/shell: MIT; see app/licenses/Xiatiao-MIT.txt and individual notices.
+- Inter and Noto Sans SC in app/assets/fonts: SIL Open Font License 1.1.
+  See app/licenses/OFL-Inter.txt and app/licenses/OFL-NotoSansSC.txt.
 - airdrop: MIT; see airdrop/LICENSE and source-file attribution.
 - awdl and upstream/owl: GPL-3.0-or-later, except separately marked files;
   see awdl/LICENSE and upstream/owl/COPYING.
@@ -17,7 +20,11 @@ Firmware, Wintun, Python runtime binaries, and signing credentials are not
 included in this source repository. Their notices are retained as dependency
 documentation. They keep their separate licenses if included in a distribution.
 
-Artwork, Apple marks and the AirDrop symbol are excluded from the MIT grant
-for code. See app/design-sources/ARTWORK.md.
+The optional multi-adapter build uses external components with separate terms.
+See docs/MULTIRADIO-SOURCES.md for their source, notices and build information.
+
+Artwork, example photographs, Apple marks and the AirDrop symbol are excluded
+from the MIT grant for code. See app/design-sources/ARTWORK.md and
+docs/images/README.md.
 
 This file is a license map, not a replacement for any original license.

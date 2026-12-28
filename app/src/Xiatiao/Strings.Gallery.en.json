@@ -1,0 +1,20 @@
+{
+  "名称": "Name",
+  "来自": "From",
+  "时间": "Time",
+  "大小": "Size",
+  "今天 {0}": "Today {0}",
+  "昨天 {0}": "Yesterday {0}",
+  "未知设备": "Unknown device",
+  "网页": "Web",
+  "拖走全部 {0} 项": "Drag all {0} items",
+  "单击选中这批文件，拖动可复制到别处": "Click to select this batch or drag to copy it elsewhere",
+  "已选 {0} 项。实况照片拖出时带照片和 MOV，按住 Alt 只带照片": "{0} selected. Drag for photo + MOV, Alt-drag for photo only",
+  "已选 {0} 项，可以直接拖走": "{0} selected. Drag to copy",
+  "{0} 项，可以直接拖到别的窗口": "{0} files. Drag to another window to copy",
+  "文件会存到“{0}”": "Files are saved to “{0}”",
+  "复制": "Copy",
+  "更多操作": "More actions",
+  "移除记录，保留文件": "Remove from history only",
+  "删除文件…": "Delete files…"
+}

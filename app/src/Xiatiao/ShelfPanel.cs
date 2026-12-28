@@ -9,6 +9,11 @@ namespace Winawdl.Xiatiao;
 
 public sealed class ReceivedListBox : ListBox
 {
+    public static readonly DependencyProperty ViewIndexProperty =
+        DependencyProperty.Register(nameof(ViewIndex), typeof(int), typeof(ReceivedListBox), new FrameworkPropertyMetadata(1));
+    public int ViewIndex { get => (int)GetValue(ViewIndexProperty); internal set => SetValue(ViewIndexProperty, value); }
+    internal GalleryHeaders? Headers { get; set; }
+
     internal void SelectBatch(HashSet<object> items)
     {
         if (SelectedItems.Count != items.Count || !items.SetEquals(SelectedItems.Cast<object>()))
@@ -16,14 +21,13 @@ public sealed class ReceivedListBox : ListBox
     }
 }
 
-// Uniform tiles, pixel scrolling. The same geometry drives layout, reveal and
-// hit testing, so a marquee also includes rows no longer on the screen.
+// One shared layout drives scrolling, recycling, keyboard reveal and marquee hits.
 public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
 {
-    private Size _cell, _viewport, _extent;
-    private Thickness _margin;
-    private int _columns = 1;
+    private GalleryLayout? _layout;
+    private Size _viewport, _extent;
     private double _offset;
+    private DateTime _today = DateTime.Today;
     private readonly ThumbnailQueue _thumbnails;
     internal IEnumerable<ReceivedItem> Realized => InternalChildren.OfType<ListBoxItem>()
         .Select(tile => tile.Content).OfType<ReceivedItem>();
@@ -35,11 +39,28 @@ public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
         Unloaded += (_, _) => _thumbnails.Update([]);
     }
 
-    private void UpdateThumbnails() => _thumbnails.Update(IsVisible ? Realized : []);
+    private void UpdateThumbnails()
+    {
+        int width = _layout?.View switch { 0 => 184, 2 => 58, 3 => 24, _ => 100 };
+        int pixels = (int)Math.Ceiling(width * VisualTreeHelper.GetDpi(this).DpiScaleX);
+        _thumbnails.Update(IsVisible ? Realized : [], Math.Clamp(pixels, 48, 512));
+    }
 
     internal void RefreshVisible()
     {
-        foreach (var row in Realized) row.RefreshAvailability();
+        var today = DateTime.Today;
+        bool newDay = _today != today;
+        _today = today;
+        if (newDay && ItemsControl.GetItemsOwner(this) is ReceivedListBox list)
+        {
+            list.Headers?.Children.Clear();
+            InvalidateArrange();
+        }
+        foreach (var row in Realized)
+        {
+            row.RefreshAvailability();
+            if (newDay) row.RefreshLanguage();
+        }
     }
 
     protected override Size MeasureOverride(Size available)
@@ -49,34 +70,22 @@ public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
         int count = owner.Items.Count;
         double width = double.IsFinite(available.Width) ? available.Width : 860;
         double height = double.IsFinite(available.Height) ? available.Height : 900;
-        if (count == 0 || width <= 0 || height <= 0)
+        int view = (owner as ReceivedListBox)?.ViewIndex ?? 1;
+        if (_layout is null || _layout.Width != width || _layout.View != view)
         {
-            Trim(0, 0);
-            SetMetrics(new Size(width, height), 0);
-            return _viewport;
+            var previous = _layout;
+            _layout = new GalleryLayout(owner.Items, view, width);
+            if (count > 0 && previous != null && _offset > 0)
+            {
+                // Keep the leading visible file in place on a resize or zoom.
+                var first = Math.Min(count - 1, previous.Range(_offset + previous.Pinned, _offset + height).First);
+                _offset = _layout.Bounds(first).Top - _layout.Pinned;
+            }
         }
-        if (_cell.IsEmpty || _cell.Width == 0 || _cell.Height == 0)
-        {
-            // Use the actual styled tile (including margins) for this DPI.
-            Generate(0, 1, new Size(double.PositiveInfinity, double.PositiveInfinity));
-            var first = (FrameworkElement)InternalChildren[0];
-            _cell = first.DesiredSize;
-            _margin = first.Margin;
-            if (_cell.Width <= 0 || _cell.Height <= 0) return default;
-        }
-        int columns = Math.Max(1, (int)(width / _cell.Width));
-        if (columns != _columns)
-        {
-            int first = (int)(_offset / _cell.Height) * _columns;
-            _offset = (first / columns) * _cell.Height + _offset % _cell.Height;
-            _columns = columns;
-        }
-        SetMetrics(new Size(width, height), Math.Ceiling((double)count / _columns) * _cell.Height);
-        // One row of overscan on each side keeps keyboard and wheel navigation smooth.
-        int start = Math.Max(0, (int)(_offset / _cell.Height) - 1) * _columns;
-        int end = Math.Min(count, ((int)Math.Ceiling((_offset + height) / _cell.Height) + 1) * _columns);
+        SetMetrics(new Size(width, height), _layout.Height);
+        var (start, end) = _layout.Range(_offset, _offset + height, overscan: true);
         Trim(start, end);
-        Generate(start, end, _cell);
+        if (start < end) Generate(start, end, _layout.Cell);
         return _viewport;
     }
 
@@ -127,18 +136,24 @@ public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
 
     protected override Size ArrangeOverride(Size size)
     {
+        if (_layout is null) return size;
         for (int i = 0; i < InternalChildren.Count; i++)
         {
             var index = ItemContainerGenerator.IndexFromGeneratorPosition(new GeneratorPosition(i, 0));
-            var point = new Point(index % _columns * _cell.Width, index / _columns * _cell.Height - _offset);
-            InternalChildren[i].Arrange(new Rect(point, _cell));
+            if (index < 0) continue;
+            var rect = _layout.Bounds(index);
+            rect.Offset(0, -_offset);
+            InternalChildren[i].Arrange(rect);
         }
+        if (ItemsControl.GetItemsOwner(this) is ReceivedListBox list)
+            list.Headers?.Display(list, _layout, _offset, size.Height);
         UpdateThumbnails();
         return size;
     }
 
     protected override void OnItemsChanged(object sender, ItemsChangedEventArgs args)
     {
+        _layout = null;
         base.OnItemsChanged(sender, args);
         if (args.Action is NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Replace or NotifyCollectionChangedAction.Move)
         {
@@ -150,27 +165,24 @@ public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
 
     internal IEnumerable<object> Intersecting(ListBox list, Rect contentBounds)
     {
-        if (_cell.Width <= 0 || _cell.Height <= 0 || contentBounds.IsEmpty) yield break;
+        if (_layout is null || contentBounds.IsEmpty) yield break;
         var origin = TranslatePoint(default, list);
         contentBounds.Offset(-origin.X, -origin.Y);
-        int start = Math.Max(0, (int)Math.Floor(contentBounds.Top / _cell.Height)) * _columns;
-        int end = Math.Min(list.Items.Count, (int)Math.Ceiling(contentBounds.Bottom / _cell.Height) * _columns);
+        var (start, end) = _layout.Range(contentBounds.Top, contentBounds.Bottom);
         for (int i = start; i < end; ++i)
         {
-            var bounds = new Rect((i % _columns) * _cell.Width + _margin.Left, (i / _columns) * _cell.Height + _margin.Top,
-                _cell.Width - _margin.Left - _margin.Right, _cell.Height - _margin.Top - _margin.Bottom);
-            var overlap = Rect.Intersect(bounds, contentBounds);
+            var overlap = Rect.Intersect(_layout.Bounds(i), contentBounds);
             if (overlap.Width > 0 && overlap.Height > 0) yield return list.Items[i];
         }
     }
 
     protected override void BringIndexIntoView(int index)
     {
-        if (index < 0 || _cell.Height <= 0) return;
-        double top = index / _columns * _cell.Height;
-        if (top < _offset) SetVerticalOffset(top);
-        else if (top + _cell.Height > _offset + ViewportHeight)
-            SetVerticalOffset(Math.Max(0, top + _cell.Height - ViewportHeight));
+        if (index < 0 || _layout is null) return;
+        var rect = _layout.Bounds(index);
+        if (rect.Top < _offset + _layout.Pinned) SetVerticalOffset(rect.Top - _layout.Pinned);
+        else if (rect.Bottom > _offset + ViewportHeight)
+            SetVerticalOffset(Math.Max(0, rect.Bottom - ViewportHeight));
     }
 
     public Rect MakeVisible(Visual visual, Rect rectangle)
@@ -178,7 +190,8 @@ public sealed class ShelfPanel : VirtualizingPanel, IScrollInfo
         if (visual == this || !IsAncestorOf(visual) || rectangle.IsEmpty) return Rect.Empty;
         var rect = visual.TransformToAncestor(this).TransformBounds(rectangle);
         double old = _offset;
-        if (rect.Top < 0) SetVerticalOffset(old + rect.Top);
+        var pinned = _layout?.Pinned ?? 0;
+        if (rect.Top < pinned) SetVerticalOffset(old + rect.Top - pinned);
         else if (rect.Bottom > ViewportHeight) SetVerticalOffset(old + rect.Bottom - ViewportHeight);
         rect.Offset(0, old - _offset);
         return Rect.Intersect(rect, new Rect(_viewport));

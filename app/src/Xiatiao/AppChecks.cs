@@ -290,7 +290,7 @@ internal static class AppChecks
         var receive = Path.Combine(folder, "loopback-received"); Directory.CreateDirectory(receive);
         var data = Path.Combine(folder, "loopback-state");
         var source = Path.Combine(folder, "loopback-payload.txt");
-        File.WriteAllText(source, "Airdrop for Windows真实 HTTPS/CPIO 回环接收验证 " + Guid.NewGuid());
+        File.WriteAllText(source, "Airdrop for Windows 真实 HTTPS/CPIO 回环接收验证 " + Guid.NewGuid());
         var events = new BlockingCollection<JsonElement>();
         using var receiver = new ReceiverProcess();
         receiver.Event += events.Add;
@@ -311,7 +311,7 @@ internal static class AppChecks
             }
             throw new TimeoutException("没有收到接收服务事件：" + expected);
         }
-        receiver.Start("虾条回环验证", receive, data, loopback: true, port: requestedPort);
+        receiver.Start("Airdrop for Windows", receive, data, loopback: true, port: requestedPort);
         Process? sender = null;
         try
         {
@@ -367,7 +367,7 @@ internal static class AppChecks
             System.Diagnostics.PresentationTraceSources.DataBindingSource.Listeners.Add(new System.Diagnostics.TextWriterTraceListener(bindingErrors));
             using var empty = new AppController(true); empty.Preview(false);
             var blank = new XiatiaoWindow(empty); Save(blank, 860, 900, Path.Combine(folder, "empty.png"));
-            CheckSwitchAlignment(blank, folder);
+            CheckDesktop(blank, folder);
             using var full = new AppController(true); full.Preview(true);
             full.Files.Clear();
             var sample = Path.Combine(folder, L.IsEnglish ? "Xiatiao icon.png" : "虾条图标.png"); File.Copy(Path.Combine(AppContext.BaseDirectory, "assets", "xiatiao-airdrop.png"), sample, true);
@@ -389,51 +389,64 @@ internal static class AppChecks
         }
         catch (Exception error) { File.WriteAllText(Path.Combine(folder, "render-error.txt"), error.ToString()); return 1; }
     }
-    internal static void Save(Window window, double width, double height, string path)
+    internal static void Save(Window window, double width, double height, string path, double scale = 1)
     {
         // Render the actual WPF view without showing a native window or taking focus.
         window.Width = width; window.Height = height;
-        if (window is XiatiaoWindow main) main.ApplyHeight(height);
+        if (window is XiatiaoWindow main) main.ApplyLayout(width);
         var view = (FrameworkElement)window.Content; view.Width = double.NaN; view.Height = double.NaN;
+        if (VisualTreeHelper.GetParent(view) is null && VisualTreeHelper.GetDpi(view).DpiScaleX != scale)
+            VisualTreeHelper.SetRootDpi(view, new DpiScale(scale, scale));
         view.Measure(new Size(width, height)); view.Arrange(new Rect(0, 0, width, height)); view.UpdateLayout();
         var frame = new DispatcherFrame(); Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => frame.Continue = false)); Dispatcher.PushFrame(frame);
-        var image = new RenderTargetBitmap((int)width, (int)height, 96, 96, PixelFormats.Pbgra32);
+        // A detached view has no composition pass after deferred binding and theme changes.
+        view.Measure(new Size(width, height)); view.Arrange(new Rect(0, 0, width, height)); view.UpdateLayout();
+        var image = new RenderTargetBitmap((int)Math.Round(width * scale), (int)Math.Round(height * scale),
+            96 * scale, 96 * scale, PixelFormats.Pbgra32);
         var background = new DrawingVisual(); using (var context = background.RenderOpen()) context.DrawRectangle(window.Background, null, new Rect(0, 0, width, height));
         image.Render(background); image.Render(view);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image)); using var stream = File.Create(path); encoder.Save(stream);
     }
 
-    private static void CheckSwitchAlignment(XiatiaoWindow window, string folder)
+    private static void CheckDesktop(XiatiaoWindow window, string folder)
     {
-        var observations = new List<object>();
-        var top = (FrameworkElement)window.FindName("AirDropSwitch");
-        var bottom = (FrameworkElement)window.FindName("AutoStartSwitch");
-        var settings = (System.Windows.Controls.ScrollViewer)window.FindName("SettingsScroller");
-        var expander = (System.Windows.Controls.Button)window.FindName("SettingsButton");
-        void Record(string state, bool expanded)
+        var model = (AppController)window.DataContext;
+        var original = DesktopTheme.Dark;
+        try
         {
-            var view = (Visual)window.Content;
-            var topBounds = top.TransformToAncestor(view).TransformBounds(new Rect(top.RenderSize));
-            var bottomBounds = bottom.TransformToAncestor(view).TransformBounds(new Rect(bottom.RenderSize));
-            var delta = topBounds.Right - bottomBounds.Right;
-            observations.Add(new { state, expanded, scrollbar = settings.ComputedVerticalScrollBarVisibility.ToString(),
-                topRight = topBounds.Right, bottomRight = bottomBounds.Right, deltaDip = delta });
-            if (top.ActualWidth < 50 || (expanded && Math.Abs(delta) > 0.5))
-                throw new InvalidOperationException("开关没有沿同一条右边线对齐：" + state + " 差 " + delta);
+            foreach (bool dark in new[] { false, true })
+            {
+                DesktopTheme.Apply(dark);
+                var theme = dark ? "dark" : "light";
+                window.ShowSettings();
+                var settings = window.Settings ?? throw new InvalidOperationException("Missing settings panel");
+                Save(window, 640, 480, Path.Combine(folder, $"settings-{theme}.png"), 2);
+                if (settings.AutoStartSwitch.IsChecked != model.AutoStart || settings.DeviceField.Text != model.DeviceName ||
+                    !Equals(settings.LanguageChoice.SelectedValue, model.Language)) throw new InvalidOperationException("Settings binding");
+                window.DismissSettings();
+                foreach (int width in new[] { 640, 719, 720, 860 })
+                {
+                    Save(window, width, width == 640 ? 480 : 720, Path.Combine(folder, $"desktop-{width}-{theme}.png"));
+                    CheckTitleBar(window, width);
+                    if (window.Sidebar.Visibility != (width < 720 ? Visibility.Collapsed : Visibility.Visible)
+                        || window.AirDropSwitch.ActualWidth < 195 || window.AskOption.ActualWidth < 60 ||
+                        window.Sidebar.Visibility == window.MiniSettings.Visibility || window.FileList.ActualHeight < 160)
+                        throw new InvalidOperationException("Desktop layout at " + width);
+                }
+            }
         }
-        Record("expanded-no-scrollbar", true);
-        expander.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-        Save(window, 640, 720, Path.Combine(folder, "alignment-collapsed.png"));
-        Record("collapsed", false);
-        expander.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-        Save(window, 640, 720, Path.Combine(folder, "alignment-compact.png"));
-        Record("compact-expanded-with-scrollbar", true);
-        settings.ScrollToEnd();
-        Save(window, 640, 720, Path.Combine(folder, "alignment-compact-bottom.png"));
-        Record("compact-expanded-scrolled-to-bottom", true);
-        settings.ScrollToHome();
-        Save(window, 860, 900, Path.Combine(folder, "alignment-normal.png"));
-        Record("normal-expanded-restored", true);
-        Store.Write(Path.Combine(folder, "switch-alignment.json"), new { passed = true, observations, desktopInputSent = false });
+        finally { DesktopTheme.Apply(original); }
+    }
+
+    internal static void CheckTitleBar(XiatiaoWindow window, int width)
+    {
+        double Left(FrameworkElement view) => view.TranslatePoint(new Point(), window.ShellFrame).X;
+        double Right(FrameworkElement view) => Left(view) + view.ActualWidth;
+        if (Math.Abs(Right(window.WindowCloseButton) - width) > 1 ||
+            Right(window.AirDropSwitch) > Left(window.ViewControls) ||
+            (window.SendLabel.Visibility == Visibility.Visible && Right(window.SendLabel) > Right(window.SendButton)) ||
+            Right(window.SendButton) > Left(window.WindowCloseButton) - 82)
+            throw new InvalidOperationException($"Title bar at {width}, modes end {Right(window.AirDropSwitch)}, " +
+                $"views start {Left(window.ViewControls)}, send end {Right(window.SendButton)}, close end {Right(window.WindowCloseButton)}");
     }
 }

@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$RuntimeDir,
     [string]$FirmwareDir,
     [Parameter(Mandatory)][string]$OutputDir,
-    [ValidateSet('mt7925','rtl8852ce')][string]$Backend='mt7925',
+    [ValidateSet('mt7925','rtl8852ce','multi')][string]$Backend='mt7925',
     [string]$RealtekPackageDir,
     [string]$RealtekSourceDir
 )
@@ -47,12 +47,30 @@ function Copy-Tree([string]$Source, [string]$Destination) {
     }
 }
 
-foreach ($source in (@($publish, $python, $sourceRuntime, $sourceReceiver, $sourceFirmware, $realtekSources, (Join-Path $appRoot 'assets'), (Join-Path $appRoot 'licenses'), (Join-Path $appRoot 'design-sources')) | Where-Object {$_})) {
+foreach ($source in (@($publish, $python, $sourceRuntime, $sourceReceiver, $sourceFirmware, $realtekSources, (Join-Path $appRoot 'assets'), (Join-Path $appRoot 'licenses'), (Join-Path $appRoot 'design-sources'), (Join-Path $appRoot 'shell')) | Where-Object {$_})) {
     Assert-OrdinaryTree $source
     if ($output.StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or $source.StartsWith($output.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '输出目录不能与输入树重叠。' }
 }
 foreach ($name in @('XiatiaoAirDrop.exe', 'XiatiaoAirDrop.dll', 'XiatiaoAirDrop.deps.json', 'XiatiaoAirDrop.runtimeconfig.json')) {
     if (-not (Test-Path -LiteralPath (Join-Path $publish $name) -PathType Leaf)) { throw "发布目录缺少 $name" }
+}
+# Build and exercise the native DLL once, before packaging. Do not compile or run a binary here.
+$shellFiles = @('XiatiaoExplorer.dll','AppxManifest.xml','Register-Explorer.ps1',
+                'assets/StoreLogo.png','assets/Square44x44Logo.png','assets/Square150x150Logo.png')
+foreach ($name in $shellFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $publish "shell/$name") -PathType Leaf)) {
+        throw "缺少 shell/$name，请先运行 app\shell\build.ps1 -OutputDir <PublishDir>。"
+    }
+}
+if (@(Get-ChildItem -LiteralPath (Join-Path $publish 'shell') -File -Force -Recurse).Count -ne $shellFiles.Count) {
+    throw 'shell 发布目录中含有多余的编译或测试文件。'
+}
+$sharedFiles = @('shell/AppxManifest.xml','shell/Register-Explorer.ps1','licenses/OFL-Inter.txt','licenses/OFL-NotoSansSC.txt')
+foreach ($family in 'Inter','NotoSansSC') {
+    foreach ($weight in 'Regular','Medium','SemiBold') { $sharedFiles += "assets/fonts/$family-$weight.ttf" }
+}
+foreach ($name in $sharedFiles) {
+    Assert-Hash (Join-Path $publish $name) (Get-FileHash -LiteralPath (Join-Path $appRoot $name) -Algorithm SHA256).Hash
 }
 if (-not (Test-Path -LiteralPath (Join-Path $python 'python.exe') -PathType Leaf)) { throw '便携 Python 缺少 python.exe。' }
 $runtimeHashes = [ordered]@{
@@ -66,6 +84,18 @@ $firmwareHashes = [ordered]@{
 }
 $runtimePaths=@{'awdld.exe'='awdld.exe';'winawdl_mt7925.exe'='winawdl_mt7925.exe';'wintun.dll'='wintun.dll'}
 $realtekSourceHashes=@{}
+if($Backend -eq 'multi'){
+    $bundle = Get-Content -Raw -LiteralPath (Join-Path $appRoot 'src/Xiatiao/RadioBundle.json') -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    if ($bundle.version -cne 'nekodrop-v3.6.5') { throw '多网卡组件版本不匹配。' }
+    $runtimeHashes = $bundle.files
+    foreach ($name in $runtimeHashes.Keys) { $runtimePaths[$name] = "runtime/$name" }
+    $sourceFirmware = Join-Path $sourceRuntime 'runtime/firmware'
+    $firmwareHashes = [ordered]@{}
+    foreach ($name in $bundle.firmware.Keys) { $firmwareHashes[$name] = $bundle.firmware[$name].sha256 }
+    foreach ($name in @('licenses','provenance.txt')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $sourceRuntime $name))) { throw "缺少多网卡来源或许可：$name" }
+    }
+}
 if($Backend -eq 'rtl8852ce'){
     $runtimeHashes=[ordered]@{
         'awdld.exe'='ae9c4ba3eb8583e3792b4d6c10cd40191c44ed8440d1bc942cbafeb99cd91af9'
@@ -95,10 +125,17 @@ if ($pathFiles.Count -ne 1) { throw '便携 Python 应包含一个明确的隔�
 $paths = @(Get-Content -LiteralPath $pathFiles[0].FullName)
 if ('../receiver' -notin $paths) { Add-Content -LiteralPath $pathFiles[0].FullName -Value '../receiver' -Encoding ascii }
 foreach ($folder in @('runtime', 'scripts')) { [IO.Directory]::CreateDirectory((Join-Path $output $folder)) | Out-Null }
-if($Backend -eq 'mt7925'){[IO.Directory]::CreateDirectory((Join-Path $output 'firmware'))|Out-Null}
+$firmwareTarget = if ($Backend -eq 'multi') { 'runtime/firmware' } else { 'firmware' }
+if($firmwareHashes.Count){[IO.Directory]::CreateDirectory((Join-Path $output $firmwareTarget))|Out-Null}
 foreach ($entry in $runtimeHashes.GetEnumerator()) { Copy-Item -LiteralPath (Join-Path $sourceRuntime $runtimePaths[$entry.Key]) -Destination (Join-Path $output "runtime\$($entry.Key)") }
-foreach ($entry in $firmwareHashes.GetEnumerator()) { Copy-Item -LiteralPath (Join-Path $sourceFirmware $entry.Key) -Destination (Join-Path $output "firmware\$($entry.Key)") }
+foreach ($entry in $firmwareHashes.GetEnumerator()) { Copy-Item -LiteralPath (Join-Path $sourceFirmware $entry.Key) -Destination (Join-Path $output "$firmwareTarget\$($entry.Key)") }
 if($Backend -eq 'mt7925'){Copy-Item -LiteralPath (Join-Path $sourceFirmware 'LICENCE.mediatek') -Destination (Join-Path $output 'firmware\LICENCE.mediatek')}
+if($Backend -eq 'multi'){
+    Copy-Tree (Join-Path $sourceRuntime 'licenses') (Join-Path $output 'licenses/nekodrop')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'check-adapters.ps1') -Destination (Join-Path $output 'scripts/check-adapters.ps1')
+    Copy-Item -LiteralPath (Join-Path $sourceRuntime 'provenance.txt') -Destination (Join-Path $output 'licenses/nekodrop/provenance.txt')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'docs/MULTIRADIO.md') -Destination (Join-Path $output 'START-HERE.md')
+}
 foreach ($folder in @('licenses', 'design-sources')) { Copy-Tree (Join-Path $appRoot $folder) (Join-Path $output $folder) }
 [IO.Directory]::CreateDirectory((Join-Path $output 'assets')) | Out-Null
 foreach ($asset in @('xiatiao-airdrop.png', 'xiatiao-airdrop.ico', 'airdrop_invite.wav')) { Copy-Item -LiteralPath (Join-Path $appRoot "assets\$asset") -Destination (Join-Path $output "assets\$asset") }
@@ -112,7 +149,7 @@ foreach ($folder in @('airdrop', 'awdl', 'radio', 'driver', 'upstream', 'docs', 
     Copy-Tree (Join-Path $repoRoot $folder) (Join-Path $sourceRoot $folder)
 }
 $sourceApp = Join-Path $sourceRoot 'app'
-foreach ($folder in @('src', 'assets', 'licenses', 'scripts', 'design-sources', 'installer', 'tests')) {
+foreach ($folder in @('src', 'assets', 'licenses', 'scripts', 'design-sources', 'installer', 'tests', 'shell')) {
     Copy-Tree (Join-Path $appRoot $folder) (Join-Path $sourceApp $folder)
 }
 foreach ($name in @('XiatiaoAirDrop.csproj', 'XiatiaoAirDrop.sln', 'Directory.Build.props', 'NuGet.config', 'app.manifest')) {
@@ -136,9 +173,10 @@ foreach ($file in Get-ChildItem -LiteralPath $output -Recurse -File -Force | Sor
 $manifest = [ordered]@{
     schema = 'xiatiao.runtime.v1'
     product = 'XiatiaoAirDrop'
+    explorerIntegration = 'xiatiao.explorer.v1'
     createdUtc = [DateTime]::UtcNow.ToString('o')
     radioBackend = $Backend
-    sourceRuntime = $(if($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-local-0.2.14'})
+    sourceRuntime = $(if($Backend -eq 'multi'){$bundle.version}elseif($Backend -eq 'rtl8852ce'){'rtl8852ce-winawdl-v0.3.0'}else{'mt7925-transfer-runtime-local-0.2.14'})
     sourceReceiver = 'source/airdrop'
     files = $files
 }

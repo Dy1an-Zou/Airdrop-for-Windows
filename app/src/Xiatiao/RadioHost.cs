@@ -44,7 +44,7 @@ public static class RadioHost
             ProtectedFiles.CheckChain(manifestPath, InstallFolder);
             using var manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
             Backend = RadioBackend.FromManifest(manifest.RootElement);
-            ProtectedFiles.VerifyManifest(InstallFolder, Backend.Pins);
+            ProtectedFiles.VerifyManifest(InstallFolder, Backend.Pins, Backend.IsMulti);
             using var unique = new Mutex(true, @"Local\" + RadioClient.PipeName + ".host", out var first);
             if (!first) return 0;
             return ServeAsync(diagnostics).GetAwaiter().GetResult();
@@ -154,7 +154,7 @@ public static class RadioHost
                 if (owner.HasExited || owner.SessionId != self.SessionId ||
                     !string.Equals(Native.ProcessImage(owner.Id), Path.Combine(InstallFolder, "XiatiaoAirDrop.exe"),
                         StringComparison.OrdinalIgnoreCase))
-                    throw new UnauthorizedAccessException("无线助手仅接受当前会话中已安装的虾条 AirDrop");
+                    throw new UnauthorizedAccessException("无线助手仅接受当前会话中已安装的 Airdrop for Windows");
                 reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
                 using var firstRead = CancellationTokenSource.CreateLinkedTokenSource(arrival.Token);
                 firstRead.CancelAfter(TimeSpan.FromSeconds(10));
@@ -212,6 +212,15 @@ public static class RadioHost
 
     internal static async Task VerifyDeviceAsync()
     {
+        if (Backend.IsMulti)
+        {
+            var inventory = await RadioInventory.ReadAsync(verify: true);
+            var (device, plan) = inventory.Select(_instance, Backend.ChinaIndoor);
+            RadioInventory.VerifyDriver(device);
+            Backend = Backend.Bind(plan, device.Id);
+            _instance = device.Instance;
+            return;
+        }
         if (Backend.IsRealtek) { await VerifyRealtekAsync(); return; }
         var json = await SystemCommand.PowerShellAsync(
             "$matches=@(Get-PnpDevice -PresentOnly -InstanceId '" + SupportedHardware + "\\*' -ErrorAction Stop | Where-Object {" +
@@ -259,10 +268,10 @@ public static class RadioHost
             "$ids=@((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_HardwareIds).Data);" +
             "$inf=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_DriverInfPath).Data;" +
             "if($inf -notmatch '^oem[0-9]+\\.inf$'){throw 'RTL8852CE driver INF is not an installed OEM package'};" +
-            "$packages=@(Get-WindowsDriver -Online -Driver $inf -ErrorAction Stop);" +
+            "$packages=@(Get-WindowsDriver -Online -Driver $inf -ErrorAction Stop | ForEach-Object { [string]$_.OriginalFileName } | Sort-Object -Unique);" +
             "if($packages.Count -ne 1){throw 'RTL8852CE driver package is ambiguous'};" +
             "@{instance=$d.InstanceId;status=$d.Status;service=$s;problem=$p;classGuid=[string]$g;hardwareIds=$ids;" +
-            "inf=$packages[0].OriginalFileName}|ConvertTo-Json -Compress");
+            "inf=$packages[0]}|ConvertTo-Json -Compress");
         using var doc = JsonDocument.Parse(json);
         var candidate = RadioBackend.ValidateRealtekDevice(doc.RootElement);
         if (_instance is not null && !string.Equals(candidate, _instance, StringComparison.OrdinalIgnoreCase))
@@ -557,7 +566,7 @@ internal static class ProtectedFiles
         }
     }
 
-    internal static void VerifyManifest(string root, IReadOnlyDictionary<string, string> pinned)
+    internal static void VerifyManifest(string root, IReadOnlyDictionary<string, string> pinned, bool strictRuntime = false)
     {
         var manifestPath = Path.Combine(root, "runtime-manifest.json");
         CheckChain(manifestPath, root);
@@ -571,6 +580,8 @@ internal static class ProtectedFiles
         {
             var name = member.Name.Replace('\\', '/');
             if (!seen.Add(name)) throw new InvalidDataException("无线助手安装清单有重复文件");
+            if (strictRuntime && name.StartsWith("runtime/", StringComparison.OrdinalIgnoreCase) && !pinned.ContainsKey(name))
+                throw new InvalidDataException("发现未登记的无线组件");
             var path = MemberPath(root, name);
             CheckChain(path, root);
             var expected = member.Value.GetString() ?? "";
@@ -634,9 +645,12 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
             _sessionFolder = null;
             _launchAttempted = false;
             var token = _starting.Token;
-            await ProgressAsync("检查专用 " + RadioHost.Backend.Name + " 网卡和驱动");
             RadioHost.ValidateInstalledLocation();
-            await RadioHost.VerifyDeviceAsync();
+            if (!RadioHost.Backend.IsMulti)
+            {
+                await ProgressAsync("检查专用 " + RadioHost.Backend.Name + " 网卡和驱动");
+                await RadioHost.VerifyDeviceAsync();
+            }
             token.ThrowIfCancellationRequested();
             await ProgressAsync("检查无线连接是否被占用");
             await ProgressAsync("检查上次连接的清理状态");
@@ -645,8 +659,16 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
             if (recoveredRules > 0)
                 await ProgressAsync("恢复上次中断的连接，已清理旧规则");
             token.ThrowIfCancellationRequested();
-            var automatic = !RadioHost.Backend.IsRealtek && !_fixedFallback && RadioBackend.IndoorChannelsEnabled();
-            await ProgressAsync("启动 AirDrop 网络接口");
+            if (RadioHost.Backend.IsMulti)
+            {
+                // The native SDK opens the first proxy / matching VID:PID. Check
+                // uniqueness after stale rule recovery and again before attaching AWDL.
+                await ProgressAsync("检查专用 PCIe / USB 网卡和驱动");
+                await RadioHost.VerifyDeviceAsync();
+                token.ThrowIfCancellationRequested();
+            }
+            var automatic = RadioHost.Backend.UsesMt7925Driver && !_fixedFallback && RadioBackend.IndoorChannelsEnabled();
+            await ProgressAsync(RadioHost.Backend.IsMulti ? "启动 " + RadioHost.Backend.Name + " 的 AirDrop 网络接口" : "启动 AirDrop 网络接口");
             try { await StartGenerationAsync(automatic, token); }
             catch (Exception error) when (automatic && error is IOException or TimeoutException or Win32Exception)
             {
@@ -692,7 +714,7 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
     {
         var backend = RadioHost.Backend;
         token.ThrowIfCancellationRequested();
-        if (!backend.IsRealtek && !RadioStatus.Read().IsFresh)
+        if (backend.UsesMt7925Driver && !RadioStatus.Read().IsFresh)
         {
             if (!RadioStatus.Read().IsStopped) throw new IOException("专用网卡未确认停止");
             await SystemCommand.RunAsync(Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
@@ -709,7 +731,13 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
         _launchAttempted = true;
         _radio = DaemonProcess.Launch("radio", Path.Combine(RadioHost.InstallFolder, "runtime", backend.Executable),
             backend.ChannelArguments(RadioHost.InstallFolder, automatic), _sessionFolder, _job);
-        await _radio.WaitForReadyAsync(TimeSpan.FromSeconds(65), token);
+        await _radio.WaitForReadyAsync(TimeSpan.FromSeconds(backend.Plan?.ReadyTimeoutSeconds ?? 65), token);
+        if (backend.IsMulti)
+        {
+            await RadioHost.VerifyDeviceAsync();
+            token.ThrowIfCancellationRequested();
+            if (_radio.Process.HasExited) throw new IOException("无线进程意外结束");
+        }
         var args = backend.SessionArguments(automatic);
         _awdl = DaemonProcess.Launch("awdl", Path.Combine(RadioHost.InstallFolder, "runtime", "awdld.exe"), args, _sessionFolder, _job);
         await _awdl.WaitForReadyAsync(TimeSpan.FromSeconds(35), token);
@@ -722,7 +750,7 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
         int reported = 0;
         while (!exited.IsCompleted)
         {
-            int channel = automatic ? awdl.Signals.Channel : RadioHost.Backend.IsRealtek ? 149 : 6;
+            int channel = automatic ? awdl.Signals.Channel : int.Parse(RadioHost.Backend.Channel, System.Globalization.CultureInfo.InvariantCulture);
             if (channel != reported && channel is 6 or 149)
             {
                 await _gate.WaitAsync();
@@ -772,7 +800,7 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
                     {
                         await SayAsync("stopping", "正在核实无线连接的关闭状态…");
                         await RadioHost.VerifyDeviceAsync();
-                        if (!RadioHost.Backend.IsRealtek)
+                        if (RadioHost.Backend.UsesMt7925Driver)
                         {
                             var status = RadioStatus.Read();
                             if (!status.IsFresh && !status.IsStopped) throw new IOException("专用网卡未确认停止");
@@ -807,12 +835,28 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
         if (radio is null && awdl is null && !_launchAttempted && !_rulesMayExist) return true;
         var notes = new List<string>();
         var processOk = true;
-        if (awdl is not null && !awdl.Process.HasExited) Native.Interrupt(awdl.Process);
-        if (radio is not null && !radio.Process.HasExited)
+        async Task StopAwdlAsync()
         {
-            try { await radio.Exited.WaitAsync(TimeSpan.FromSeconds(2)); }
+            if (awdl is null || awdl.Process.HasExited) return;
+            Native.Interrupt(awdl.Process);
+            if (RadioHost.Backend.IsMulti)
+            {
+                try { await awdl.Exited.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (TimeoutException) { notes.Add("AWDL shutdown pending"); }
+            }
+        }
+        async Task StopRadioAsync()
+        {
+            if (radio is null || radio.Process.HasExited) return;
+            if (RadioHost.Backend.Plan?.AcceptsQuit == true)
+            {
+                try { await radio.Process.StandardInput.WriteLineAsync("quit").WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (Exception e) when (e is IOException or InvalidOperationException or TimeoutException) { notes.Add(e.Message); }
+            }
+            try { await radio.Exited.WaitAsync(TimeSpan.FromSeconds(RadioHost.Backend.IsMulti ? 15 : 2)); }
             catch (TimeoutException) { Native.Interrupt(radio.Process); }
         }
+        await RadioPlan.StopPairAsync(RadioHost.Backend.Plan, StopRadioAsync, StopAwdlAsync);
         foreach (var daemon in new[] { radio, awdl })
         {
             if (daemon is null) continue;
@@ -845,7 +889,7 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
         {
             try
             {
-                if (RadioHost.Backend.IsRealtek) { await RadioHost.VerifyDeviceAsync(); driverOk = true; }
+                if (!RadioHost.Backend.UsesMt7925Driver) { await RadioHost.VerifyDeviceAsync(); driverOk = true; }
                 else driverOk = RadioStatus.Read().IsStopped;
             }
             catch (Exception e) when (e is IOException or InvalidDataException or Win32Exception or TimeoutException or JsonException or UnauthorizedAccessException) { notes.Add(e.Message); }
@@ -860,7 +904,7 @@ internal sealed class RadioSession(Func<string, string, int, Task> sendState, Ac
             {
                 File.WriteAllText(Path.Combine(_sessionFolder, "stop.json"), JsonSerializer.Serialize(new
                 { utc = DateTime.UtcNow, backend = RadioHost.Backend.Id, clean, processOk, ready, marker, driverOk, adapterOk, rulesOk,
-                    hardwareQuiescenceReadback = !RadioHost.Backend.IsRealtek, notes }, new JsonSerializerOptions { WriteIndented = true }));
+                    model = RadioHost.Backend.Name, hardwareQuiescenceReadback = RadioHost.Backend.UsesMt7925Driver, notes }, new JsonSerializerOptions { WriteIndented = true }));
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { clean = false; Faulted = true; }
         }
@@ -901,6 +945,9 @@ internal sealed class DaemonSignals(string readyMarker, bool observeChannel)
 
     internal void Record(string text)
     {
+        if (observeChannel && !Ready &&
+            text.Contains("no host interface, AWDL data will be dropped:", StringComparison.Ordinal))
+            _ready.TrySetException(new IOException("无法建立 awdl0 接口，请检查 Wintun 和 IPv6"));
         if (observeChannel && text.Contains("auto channel confirmed ", StringComparison.Ordinal) &&
             DaemonProcess.ConfirmedChannel(text) is int next)
         {
@@ -933,6 +980,7 @@ internal sealed class DaemonSignals(string readyMarker, bool observeChannel)
         try { await Task.WhenAny(_ready.Task, exited).WaitAsync(limit, cancellation); }
         catch (TimeoutException) { throw new TimeoutException(name + " 启动超时"); }
         cancellation.ThrowIfCancellationRequested();
+        if (_ready.Task.IsFaulted) await _ready.Task;
         if (exited.IsCompleted || !Ready) throw new IOException(name + " 启动失败，请查看诊断日志");
     }
 }
@@ -961,6 +1009,17 @@ internal sealed class DaemonProcess : IDisposable
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = Path.GetDirectoryName(executable),
         };
+        if (RadioHost.Backend.IsMulti)
+        {
+            foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("NEKODROP_", StringComparison.OrdinalIgnoreCase)).ToArray())
+                info.Environment.Remove(key);
+            if (name == "radio")
+            {
+                info.Environment["NEKODROP_PIN_CHANNEL"] = RadioHost.Backend.Channel;
+                info.RedirectStandardInput = RadioHost.Backend.Plan!.AcceptsQuit;
+                if (info.RedirectStandardInput) info.StandardInputEncoding = Encoding.ASCII;
+            }
+        }
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         var process = new Process { StartInfo = info };
         var log = new RollingLog(Path.Combine(logs, name + ".log"), 2 * 1024 * 1024);

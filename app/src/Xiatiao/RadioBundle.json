@@ -1,0 +1,100 @@
+{
+  "version": "nekodrop-v3.6.5",
+  "files": {
+    "nekodrop-radio-mtk.exe": "132522261e5aaf1960fc814f743ed499c803c818b8f7aef1793b900ff74c25aa",
+    "nekodrop-radio-qca.exe": "f97156551ed34c1b980d39c79ae4f1f47fc5e4ad997e255c33a6ff3fc7daf85a",
+    "nekodrop-radio-rtl.exe": "45a5bd2a4c7ffb3f91a9bc3372362f60535556642a8901c4a4a47ca79da1a48b",
+    "nekodrop-radio.exe": "8f36484e11b6ee384c645e7e356034030132ffbdf914a7a44d570b9415f47061",
+    "awdld.exe": "27c0221020b554be293c77af506558267f6bc06af00f4642477936b906557c5d",
+    "wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+  },
+  "firmware": {
+    "iwlwifi-Qu-b0-hr-b0-68.ucode": {
+      "sha256": "09cd336771bad4fc41184131c805abc3e136061f9e3fb5f92bcac687a3f3976d"
+    },
+    "iwlwifi-Qu-c0-hr-b0-68.ucode": {
+      "sha256": "80a25e1c86872f811a52fb6022f3f1182e2b4ec641954183aa20f492ab4055fb"
+    },
+    "iwlwifi-QuZ-a0-hr-b0-68.ucode": {
+      "sha256": "b2ecffd017e337712a37d7b54ab73c1296dd9752df58ed3258aa9b4ed79cec31"
+    },
+    "iwlwifi-cc-a0-68.ucode": {
+      "sha256": "4847c55420863d20d111b6a72f1fe2cf9ecd143081c57353020099be6e2af40c"
+    },
+    "iwlwifi-so-a0-gf-a0-68.ucode": {
+      "sha256": "08f78a57bd7052e07c2f597a0f22f5cd214eaf9f215912a467cdc2c1a1ae127d"
+    },
+    "iwlwifi-so-a0-gf-a0.pnvm": {
+      "sha256": "aedadb2c9e6ef9019902837d52c5ceb191603db8ea0a34d522c164250d1e02e9"
+    },
+    "iwlwifi-so-a0-hr-b0-68.ucode": {
+      "sha256": "1550c08c54ae779ae3d3a6d5e99a4239af2ef99c8404463a0869cd242a806ba0"
+    },
+    "iwlwifi-ty-a0-gf-a0-68.ucode": {
+      "sha256": "6cbc5c1d375e901c7cf57b2151cdb661b39157112884bb7d12ded69c210375eb"
+    },
+    "iwlwifi-ty-a0-gf-a0.pnvm": {
+      "sha256": "d3cb727b4a912007e5e6d3e77827a029ef21bf3cb5010d2aaef1220bff4ef772"
+    },
+    "iwlwifi-gl-c0-fm-c0-100.ucode": {
+      "sha256": "f8cc54927ae551025a7550cf2117bdda30dc1f392ee925e5c60d80a9cdb0179b",
+      "linux": "intel/iwlwifi/iwlwifi-gl-c0-fm-c0-100.ucode"
+    },
+    "iwlwifi-bz-b0-fm-c0-c107.ucode": {
+      "sha256": "75117e1bc7139e1aae3aff8af24a1118ad3f286e9473b547bedfde29868044d1",
+      "linux": "intel/iwlwifi/iwlwifi-bz-b0-fm-c0-c107.ucode"
+    },
+    "iwlwifi-bz-b0-gf-a0-100.ucode": {
+      "sha256": "fac2d6609a1983cbde715bf030f13116ac7d50252c22edc62ffd260bc655ca3e",
+      "linux": "intel/iwlwifi/iwlwifi-bz-b0-gf-a0-100.ucode"
+    },
+    "iwlwifi-bz-b0-gf-a0.pnvm": {
+      "sha256": "f9d1db89359af5426d4b912eddbccc29260c98991ea2b5be07154519198f3572",
+      "linux": "intel/iwlwifi/iwlwifi-bz-b0-gf-a0.pnvm"
+    },
+    "iwlwifi-ma-b0-gf-a0-89.ucode": {
+      "sha256": "fd745741f4b9d722cfdc313747f04b4375c1e30370b97de59e2e9712e151822e",
+      "linux": "intel/iwlwifi/iwlwifi-ma-b0-gf-a0-89.ucode"
+    },
+    "iwlwifi-ma-b0-gf-a0.pnvm": {
+      "sha256": "9d540dde17b8fce6bc08d39ac7745bafa724b6d49825c745aeb5650223424d98",
+      "linux": "intel/iwlwifi/iwlwifi-ma-b0-gf-a0.pnvm"
+    },
+    "iwlwifi-ma-b0-hr-b0-89.ucode": {
+      "sha256": "50e64cc84d5e993745e12014b8842aed2d7dd22f5b01631e3672169fc81a1090",
+      "linux": "intel/iwlwifi/iwlwifi-ma-b0-hr-b0-89.ucode"
+    },
+    "iwlwifi-sc-a0-gf-a0-100.ucode": {
+      "sha256": "9e660e664024ca4a32d4e3d17c11b764c976c4c722b0f49d2df2833985830d77",
+      "linux": "intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode"
+    },
+    "WIFI_MT7922_patch_mcu_1_1_hdr.bin": {
+      "sha256": "5356256c3a361ce6a06165f67cb01b55aecaac0e2f8d2d9cbde6312c4cf1a91c",
+      "linux": "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"
+    },
+    "WIFI_RAM_CODE_MT7922_1.bin": {
+      "sha256": "ae4dab06cc1849682e254fe97183ed093c51382baca9b3f8a00fd6809ab71884",
+      "linux": "mediatek/WIFI_RAM_CODE_MT7922_1.bin"
+    },
+    "WIFI_MT7961_patch_mcu_1_2_hdr.bin": {
+      "sha256": "a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6",
+      "linux": "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin"
+    },
+    "WIFI_RAM_CODE_MT7961_1.bin": {
+      "sha256": "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9",
+      "linux": "mediatek/WIFI_RAM_CODE_MT7961_1.bin"
+    },
+    "amss.bin": {
+      "sha256": "ffbcccbdfb19402b734132544d30c4c6dd940e71fe6c530ac11e9c6f494b3477",
+      "linux": "ath12k/WCN7850/hw2.0/ncm865/amss.bin"
+    },
+    "m3.bin": {
+      "sha256": "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
+      "linux": "ath12k/WCN7850/hw2.0/ncm865/m3.bin"
+    },
+    "board-2.bin": {
+      "sha256": "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
+      "linux": "ath12k/WCN7850/hw2.0/board-2.bin"
+    }
+  }
+}

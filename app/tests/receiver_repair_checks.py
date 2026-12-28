@@ -36,6 +36,53 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(b''.join(sender._blocks(files[0])), b'again')
         self.assertEqual(files[0].identity, cmd['identities'][0])
 
+    def test_cancel_and_upload_receipt_order(self):
+        from unittest.mock import MagicMock
+        for point, expected in [('connect', 'cancelled'), ('ask', 'cancelled'),
+                                ('stream', 'cancelled'), ('receipt', 'sent'),
+                                ('after', 'sent'), ('close', 'sent'), ('timeout', 'unknown'),
+                                ('disconnect', 'unknown'), ('rejected', 'refused')]:
+            with self.subTest(point=point):
+                path = self.folder / 'note.txt'
+                path.write_bytes(b'data')
+                files = sender.outgoing([str(path)])
+                watch = engine.SendWatch(self.events, point, sender.archive_bytes(files))
+                sending = engine.Sending(self.events, SimpleNamespace(name='PC'), None, None)
+                connection = MagicMock()
+                if point == 'connect':
+                    connection.connect.side_effect = watch.cancel
+                def ask(*args):
+                    if point == 'ask':
+                        watch.cancel()
+                    return 200, plistlib.dumps({}, fmt=plistlib.FMT_BINARY)
+                def upload(*args, **kwargs):
+                    if point == 'stream':
+                        watch.cancel()
+                    list(kwargs['body'])
+                def response():
+                    if point == 'receipt':
+                        watch.cancel()
+                        connection.sock.shutdown.assert_not_called()
+                    if point == 'timeout':
+                        raise TimeoutError()
+                    if point == 'disconnect':
+                        watch.cancel(stopping=True)
+                        raise ConnectionError()
+                    return SimpleNamespace(status=422 if point == 'rejected' else 200, read=lambda: b'')
+                connection.request.side_effect = upload
+                connection.getresponse.side_effect = response
+                if point == 'after':
+                    connection.close.side_effect = lambda: watch.cancel(stopping=True)
+                if point == 'close':
+                    connection.close.side_effect = OSError('peer closed after receipt')
+                warning = self.assertLogs(level='WARNING') if point == 'rejected' else contextlib.nullcontext()
+                with warning, patch.object(sender, 'Connection', return_value=connection), patch.object(sender, 'post_plist', ask):
+                    sending._run(watch, engine.Peer('::1', 1), files, 0)
+                states = [m['state'] for m in self.messages() if m['id'] == point]
+                self.assertEqual(states[-1], expected)
+                self.assertEqual(sum(s in ('sent', 'unknown', 'refused', 'cancelled', 'failed') for s in states), 1)
+                self.assertEqual('finishing' in states, expected != 'cancelled')
+
     def test_replaced_before_command(self):
         path = self.folder / 'input.txt'
         path.write_bytes(b'one')

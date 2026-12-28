@@ -73,6 +73,10 @@ internal static partial class FileInteractionChecks
         Drain();
         Require(old.Thumbnail == null && bad.Thumbnail == null, "Reject replaced originals and invalid images before presenting thumbnails");
         Require(current.Thumbnail is BitmapSource { IsFrozen: true, PixelWidth: 320 }, "Thumbnail decoder proceeds past a failed tile");
+        queue.Update([current], 184);
+        queue.Update([current], 58);
+        Drain();
+        Require(current.Thumbnail is BitmapSource { PixelWidth: 58 }, "Zoom discards stale thumbnail sizes");
         queue.Update([]);
         Require(current.Thumbnail == null, "Leaving the shelf releases decoded thumbnails");
         queue.Update([current]);
@@ -112,7 +116,7 @@ internal static partial class FileInteractionChecks
         var view = (FrameworkElement)window.Content;
         void Layout(double width = 860, double height = 900)
         {
-            window.ApplyHeight(height);
+            window.ApplyLayout(width);
             view.Measure(new Size(width, height));
             view.Arrange(new Rect(0, 0, width, height));
             view.UpdateLayout();

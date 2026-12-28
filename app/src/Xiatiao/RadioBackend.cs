@@ -11,6 +11,21 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
     string ReadyMarker, string Channel, string SourceRuntime, IReadOnlyDictionary<string, string> Pins)
 {
     internal bool IsRealtek => Id == "rtl8852ce";
+    internal bool IsMulti => Id == "multi";
+    internal bool UsesMt7925Driver => Id == "mt7925";
+    internal RadioPlan? Plan { get; private init; }
+    internal bool ChinaIndoor { get; private init; }
+    private RadioPlan DevicePlan => Plan ?? throw new InvalidOperationException("尚未匹配专用网卡");
+    // No executable is selected until the protected helper validates the device.
+    internal static readonly RadioBackend Multi = new("multi", "PCIe / USB", "", "", "", "",
+        RadioBundle.Source, RadioBundle.Pins);
+    internal RadioBackend Bind(RadioPlan plan, string hardware)
+    {
+        if (!IsMulti) throw new InvalidOperationException("安装包没有启用多网卡后端");
+        RadioBundle.RequirePlan(plan);
+        return this with { Name = plan.Model, Hardware = hardware, Executable = plan.Executable,
+            ReadyMarker = plan.Ready, Channel = plan.Channel.ToString(System.Globalization.CultureInfo.InvariantCulture), Plan = plan };
+    }
     internal const string RealtekDriverSha = "ed0bc40efe1fa5d069ec9c42ab5f8181de9981b986aed710c92ebb5d615c23d7";
     internal const string RealtekClass = "{42c93386-3172-4834-9a73-d5dbe38443f8}";
     internal static readonly RadioBackend MediaTek = new("mt7925", "MT7925", RadioHost.SupportedHardware,
@@ -41,21 +56,26 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
         {
             "mt7925" => MediaTek,
             "rtl8852ce" => Realtek,
+            "multi" => Multi,
             _ => throw new InvalidDataException("未知的无线后端；没有启动网卡"),
         };
         if (manifest.GetProperty("sourceRuntime").GetString() != selected.SourceRuntime)
             throw new InvalidDataException("无线后端与运行文件来源不一致");
+        if (selected.IsMulti && manifest.TryGetProperty("chinaIndoor", out var indoor))
+            selected = selected with { ChinaIndoor = indoor.GetBoolean() };
         return selected;
     }
 
-    internal string[] RadioArguments(string installFolder) => IsRealtek ? ["149", "--width", "80"] :
+    internal string[] RadioArguments(string installFolder) => IsMulti ? DevicePlan.LaunchArguments(installFolder, ChinaIndoor) :
+        IsRealtek ? ["149", "--width", "80"] :
         ["--run", "--firmware", Path.Combine(installFolder, "firmware"), "--country", "00", "--channel", "6",
          "--power-half-dbm", "44", "--fixed-channel"];
     // MT7925: announce awdld's defaults (two spatial streams, short guard interval) so
     // iPhones send faster, and send unicast data at 54 Mbit/s (the rebuilt awdld r40 -t).
     // To go back to the r39 behaviour: ["-c", Channel, "-r", "-s", "1", "-l", "-t", "12"].
     // The Realtek preview keeps its pinned winawdl 0.3.0 awdld, which has no -t.
-    internal string[] AwdlArguments => IsRealtek ? ["-c", Channel, "-r", "-s", "1", "-l"] :
+    internal string[] AwdlArguments => IsMulti ? ["-c", Channel, "-r", "-R", .. DevicePlan.AwdlExtra ?? []] :
+        IsRealtek ? ["-c", Channel, "-r", "-s", "1", "-l"] :
         ["-c", Channel, "-r", "-t", "54"];
 
     internal static bool IndoorChannelsEnabled()
@@ -71,12 +91,12 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
             RegexOptions.CultureInvariant);
     }
 
-    internal string[] ChannelArguments(string install, bool automatic) => automatic && !IsRealtek
+    internal string[] ChannelArguments(string install, bool automatic) => automatic && UsesMt7925Driver
         ? ["--run", "--firmware", Path.Combine(install, "firmware"), "--country", "CN",
            "--environment", "1", "--channel", "6", "--power-half-dbm", "44", "--auto-channel"]
         : RadioArguments(install);
 
-    internal string[] SessionArguments(bool automatic) => automatic && !IsRealtek
+    internal string[] SessionArguments(bool automatic) => automatic && UsesMt7925Driver
         ? [.. AwdlArguments, "-A"] : AwdlArguments;
 
     internal static string ValidateRealtekInstance(string? value)
@@ -111,21 +131,24 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
         return Path.Combine(Path.GetDirectoryName(full)!, "winawdl_regproxy.dll");
     }
 
-    internal static string RealtekDriverImageHash(byte[] image)
+    internal static string RealtekDriverImageHash(byte[] image) => ProxyImageHash(image, 264);
+
+    internal static string ProxyImageHash(byte[] image, int peHeader)
     {
         // Upstream signs this DLL on each user's PC. Its code must match the
         // pinned unsigned image; only the PE checksum/certificate fields and
         // appended Authenticode certificate may differ. Not a generic PE parser.
-        const int size = 110592, checksum = 352, certificate = 432;
-        if (image.Length < size || image.Length > size + 1024 * 1024 ||
-            BitConverter.ToInt32(image, 60) != 264 || BitConverter.ToUInt32(image, 264) != 0x4550 ||
-            BitConverter.ToUInt16(image, 288) != 0x20b)
-            throw new InvalidDataException("RTL8852CE 驱动映像格式不符合固定版本");
+        const int size = 110592;
+        int checksum = peHeader + 88, certificate = peHeader + 168;
+        if (peHeader is not (264 or 280) || image.Length < size || image.Length > size + 1024 * 1024 ||
+            BitConverter.ToInt32(image, 60) != peHeader || BitConverter.ToUInt32(image, peHeader) != 0x4550 ||
+            BitConverter.ToUInt16(image, peHeader + 24) != 0x20b)
+            throw new InvalidDataException("网卡驱动映像格式不符合固定版本");
         var offset = BitConverter.ToUInt32(image, certificate);
         var bytes = BitConverter.ToUInt32(image, certificate + 4);
         if (offset == 0 ? bytes != 0 || image.Length != size :
             offset != size || bytes < 8 || (ulong)offset + bytes != (ulong)image.Length)
-            throw new InvalidDataException("RTL8852CE 驱动签名区域无效");
+            throw new InvalidDataException("网卡驱动签名区域无效");
         var normalized = image[..size];
         Array.Clear(normalized, checksum, 4);
         Array.Clear(normalized, certificate, 8);
@@ -136,5 +159,5 @@ internal sealed record RadioBackend(string Id, string Name, string Hardware, str
     // STOP IOCTL. Require a fully initialized session, normal zero exit, unchanged
     // driver identity, and cleanup. Do not invent an independent DMA-quiescence claim.
     internal bool StopConfirmed(bool processes, bool ready, bool marker, bool driver, bool adapters, bool rules) =>
-        processes && (IsRealtek ? ready : marker) && driver && adapters && rules;
+        processes && (UsesMt7925Driver ? marker : ready) && driver && adapters && rules;
 }

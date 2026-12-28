@@ -1,0 +1,4 @@
+LIBRARY XiatiaoExplorer
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

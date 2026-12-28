@@ -45,6 +45,9 @@ PROGRESS_GAP_SECONDS = 0.1
 ASK_POLL_SECONDS = 0.25
 # A sender that neither leaves nor gets an answer is given up on after this.
 ASK_LONGEST_SECONDS = 300
+# The desktop declines an unanswered prompt after half a minute. Interactive
+# command line clients keep their original, longer window.
+OFFER_DECISION_SECONDS = 30
 # Asks waiting for the owner at once; more are declined, so that a flood of
 # asks cannot fill the window with prompts or hold threads for minutes.
 MAX_WAITING_ASKS = 3
@@ -81,8 +84,8 @@ class Settings:
         self.name = args.name
         self.model = args.model
         self.dest = args.dest
-        self.require_offer = args.auto_accept_offers
-        self.ask = args.ask and not self.require_offer
+        self.require_offer = args.auto_accept_offers or args.ask_offers
+        self.ask = args.ask and not args.auto_accept_offers
         self.port = args.port
         self.flags = args.flags
         self.max_receive_percent = args.max_receive_percent
@@ -96,11 +99,15 @@ class Settings:
 class Accepted:
     """One incoming transfer from its ask to its last file."""
 
-    def __init__(self, key, total):
+    def __init__(self, key, total, generation=0, links=False):
         self.key = key
         self.total = total
         self.folder = None
-        self.uploading = False
+        self.generation = generation
+        self.links = links
+        self.offered = ()
+        self.deadline = 0
+        self.timer = None
         self.said = 0.0
 
 
@@ -125,15 +132,46 @@ class Incoming(receiver.Watcher):
         self.settings = settings
         self._lock = threading.Lock()
         self._waiting = {}
-        self._keys = (f'r{number}' for number in itertools.count(1))
+        self._approved = {}
+        self._generation = 0
+        self._closed = False
+        # A late answer must not pick up r1 of a replacement engine.
+        session = secrets.token_hex(8)
+        self._keys = (f'r{session}-{number}' for number in itertools.count(1))
+
+    def invalidate(self, reason, *, ask=None, close=False):
+        """Revoke pending decisions and unclaimed offers before the settings
+        acknowledgement. An upload already consuming its grant may finish."""
+        with self._lock:
+            if ask is not None:
+                if self.settings.ask == ask:
+                    return
+                self.settings.ask = ask
+            self._closed |= close
+            self._generation += 1
+            for slot in self._waiting.values():
+                slot['made'].set()
+            self._waiting.clear()
+            discarded = tuple(self._approved.values())
+            self._approved.clear()
+        for token in discarded:
+            if token.timer:
+                token.timer.cancel()
+            self.events.say('lost', id=token.key, reason=reason)
 
     def _open(self, sender_name, model, files, links, waits):
         with self._lock:
+            if self._closed or waits != self.settings.ask:
+                return None
             if waits and len(self._waiting) >= MAX_WAITING_ASKS:
                 return None
             key = next(self._keys)
+            generation = self._generation
             if waits:
-                self._waiting[key] = {'made': threading.Event(), 'accept': False}
+                timeout = (OFFER_DECISION_SECONDS if getattr(self.settings, 'require_offer', False)
+                           else ASK_LONGEST_SECONDS)
+                self._waiting[key] = {'made': threading.Event(), 'accept': False,
+                                      'deadline': time.monotonic() + timeout}
         sizes = [file['size'] for file in files]
         total = sum(sizes) if sizes and None not in sizes else None
         try:
@@ -143,59 +181,99 @@ class Incoming(receiver.Watcher):
             with self._lock:
                 self._waiting.pop(key, None)
             raise
-        return Accepted(key, total)
+        return Accepted(key, total, generation, bool(links))
 
     def asked(self, ask, address, left):
         kinds = ask.get('TransferType') or {}
         links = sum(1 for item in ask.get('Items') or [] if transfer.is_web_link(item)) \
             if 'links' in kinds else 0
         waits = self.settings.ask
+        if self.settings.require_offer:
+            records = ask.get('Files') or []
+            if not (records or links) or (records and links) or any(
+                    not isinstance(entry, dict) or not isinstance(entry.get('FileName'), str)
+                    or not entry['FileName'].strip() for entry in records):
+                return None
         files = announced_files(ask)
-        if self.settings.require_offer and not (files or links):
-            return None
         accepted = self._open(ask.get('SenderComputerName'), ask.get('SenderModelName'),
                               files, links, waits)
         if accepted is None:
             return None
+        accepted.offered = tuple(ask.get('Files') or ())
         how = self._decision(accepted.key, left) if waits else 'accepted'
+        if how == 'accepted' and self.settings.require_offer and left():
+            how = 'left'
+        with self._lock:
+            if accepted.generation != self._generation:
+                how = 'declined'
         self.events.say('answered', id=accepted.key, how=how)
         if how != 'accepted':
             return None
-        if not links:
-            due = threading.Timer(UPLOAD_DUE_SECONDS, self._overdue, [accepted])
-            due.daemon = True
-            due.start()
-        return accepted
+        # The permission is valid for one upload or link batch on the asking
+        # connection. Do not hold the state lock while writing to the desktop.
+        with self._lock:
+            if accepted.generation == self._generation:
+                self._approved[accepted.key] = accepted
+                accepted.deadline = time.monotonic() + UPLOAD_DUE_SECONDS
+                if not links:
+                    accepted.timer = threading.Timer(UPLOAD_DUE_SECONDS, self._overdue, [accepted])
+                    accepted.timer.daemon = True
+                    accepted.timer.start()
+                return accepted
+        self.events.say('lost', id=accepted.key, reason='policy changed')
+        return None
 
     def _decision(self, key, left):
         with self._lock:
-            slot = self._waiting[key]
+            slot = self._waiting.get(key)
+        if slot is None:
+            return 'declined'
         try:
-            deadline = time.monotonic() + ASK_LONGEST_SECONDS
-            while time.monotonic() < deadline:
-                if slot['made'].wait(ASK_POLL_SECONDS):
-                    return 'accepted' if slot['accept'] else 'declined'
+            while (remaining := slot['deadline'] - time.monotonic()) > 0:
+                if slot['made'].wait(min(ASK_POLL_SECONDS, remaining)):
+                    with self._lock:
+                        if self._waiting.get(key) is not slot:
+                            return 'declined'
+                        if time.monotonic() >= slot['deadline']:
+                            return 'expired'
+                        return 'accepted' if slot['accept'] else 'declined'
                 if left():
                     return 'left'
             return 'expired'
         finally:
             with self._lock:
-                del self._waiting[key]
+                self._waiting.pop(key, None)
 
     def answer(self, key, accept):
         with self._lock:
             slot = self._waiting.get(key)
-        if slot:
+            if (type(accept) is not bool or not slot or slot['made'].is_set()
+                    or time.monotonic() >= slot['deadline']):
+                return False
             slot['accept'] = accept
             slot['made'].set()
-        return bool(slot)
+            return True
 
     def _overdue(self, accepted):
         with self._lock:
-            if accepted.uploading:
+            if self._approved.pop(accepted.key, None) is None:
                 return
-            accepted.uploading = True
         self.events.say('lost', id=accepted.key, reason='nothing arrived')
+
+    def _claim(self, accepted, *, links):
+        with self._lock:
+            if accepted.links != links or self._approved.get(accepted.key) is not accepted:
+                return False
+            del self._approved[accepted.key]
+            if accepted.timer:
+                accepted.timer.cancel()
+            if time.monotonic() < accepted.deadline:
+                return True
+        self.events.say('lost', id=accepted.key, reason='nothing arrived')
+        return False
+
+    def links_started(self, accepted):
+        return self._claim(accepted, links=True)
 
     def upload_started(self, accepted, tid, total):
         if accepted is None:
@@ -203,11 +281,14 @@ class Incoming(receiver.Watcher):
             if self.settings.require_offer or self.settings.ask:
                 return None
             accepted = self._open(None, None, [], 0, False)
-            self.events.say('answered', id=accepted.key, how='accepted')
-        with self._lock:
-            if accepted.uploading:
+            if accepted is None:
                 return None
-            accepted.uploading = True
+            self.events.say('answered', id=accepted.key, how='accepted')
+            with self._lock:
+                if accepted.generation != self._generation:
+                    return None
+        elif not self._claim(accepted, links=False):
+            return None
         accepted.total = total or accepted.total
         accepted.folder = self.settings.dest
         self.events.say('incoming', id=accepted.key, done=0, total=accepted.total)
@@ -478,6 +559,8 @@ class SendWatch(sender.Watch):
         self.total = total
         self.cancelled = False
         self.was_accepted = False
+        self.was_uploaded = False
+        self._phase_lock = threading.Lock()
         self._connection = None
         self._said = 0.0
 
@@ -508,10 +591,17 @@ class SendWatch(sender.Watch):
             self.state('sending', done=min(done, self.total))
 
     def uploaded(self):
+        with self._phase_lock:
+            self.was_uploaded = True
         self.state('finishing', done=self.total)
 
-    def cancel(self):
-        self.cancelled = True
+    def cancel(self, *, stopping=False):
+        # Closing a completed upload cannot undo it. Keep the connection
+        # intact for its receipt unless the whole engine is shutting down.
+        with self._phase_lock:
+            if self.was_uploaded and not stopping:
+                return
+            self.cancelled = True
         connection = self._connection
         if connection:
             for sock in (connection.sock, getattr(connection, 'pending_socket', None)):
@@ -581,7 +671,7 @@ class Sending:
             watches = list(self._watches.values())
             threads = list(self._threads.values())
         for watch in watches:
-            watch.cancel()
+            watch.cancel(stopping=True)
         for thread in threads:
             thread.join(timeout=3)
 
@@ -591,19 +681,22 @@ class Sending:
             watch.checkpoint()
             outcome = sender.deliver(peer.address, peer.port, scope, self.context,
                                      self.settings.name, files, watch)
-            watch.checkpoint()
             watch.state(outcome, done=watch.total if outcome == sender.SENT else None)
         except sender.FileChanged:
             watch.state('failed', reason='changed')
         except sender.Cancelled:
-            watch.state('cancelled')
+            watch.state('unknown' if watch.was_uploaded else 'cancelled')
         except TimeoutError:
-            if watch.cancelled:
+            if watch.was_uploaded:
+                watch.state('unknown')
+            elif watch.cancelled:
                 watch.state('cancelled')
             else:
                 watch.state('failed', reason='stalled' if watch.was_accepted else 'no_answer')
         except (OSError, http.client.HTTPException, ValueError) as error:
-            if watch.cancelled:
+            if watch.was_uploaded:
+                watch.state('unknown')
+            elif watch.cancelled:
                 watch.state('cancelled')
             else:
                 watch.state('failed', reason='broken' if watch.reached else 'unreachable',
@@ -651,6 +744,7 @@ class Engine:
             if found != current:
                 with self._lock:
                     self.receiving.stop()
+                    self.incoming.invalidate('link changed')
                     self.sending.stop()
                     self.scope = found[0] if found else None
                     self.looking.link(self.scope, found[1] if found else None)
@@ -663,6 +757,7 @@ class Engine:
             self.stopping.wait(LINK_POLL_SECONDS)
 
     def stop(self):
+        self.incoming.invalidate('link changed', close=True)
         self.stopping.set()
         self._link_thread.join()
         with self._lock:
@@ -683,7 +778,7 @@ class Engine:
             except argparse.ArgumentTypeError as error:
                 refused['folder'] = str(error)
         if 'ask' in command:
-            self.settings.ask = bool(command['ask'])
+            self.incoming.invalidate('policy changed', ask=command['ask'])
         self.events.say('settings', id=command.get('id'), refused=refused, **self.settings.public())
 
     def handle(self, command):
@@ -756,6 +851,9 @@ def parse_args(argv):
     policy.add_argument('--auto-accept-offers', action='store_true',
                         help='accept file and web link offers without a prompt; '
                              'uploads still require an offer on the same connection')
+    policy.add_argument('--ask-offers', action='store_true',
+                        help='require explicit approval for each file or web link offer; '
+                             'decline unoffered uploads and unanswered prompts after 30 seconds')
     parser.add_argument('--max-receive-percent', type=receiver.valid_percent,
                         default=receiver.DEFAULT_MAX_RECEIVE_PERCENT)
     parser.add_argument('--iface', default=receiver.DEFAULT_INTERFACE)

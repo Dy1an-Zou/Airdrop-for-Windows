@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -499,11 +500,13 @@ class EndWatchingFile:
 
 
 def safe_name(name, fallback):
-    """Return one non-hidden filesystem component from sender-controlled text."""
+    """Return one safe component. Ordinary ._ files keep their Windows name."""
     name = unicodedata.normalize('NFC', name.replace('\\', '/').rsplit('/', 1)[-1])
     # Windows drops trailing dots and spaces itself, which would let two
     # different names land on one file.
-    name = UNSAFE_CHAR.sub('', name).strip().lstrip('.').rstrip('. ')
+    name = UNSAFE_CHAR.sub('', name).strip().rstrip('. ')
+    if not name.startswith('._'):
+        name = name.lstrip('.')
     stem, ext = os.path.splitext(name)
     if DEVICE_NAME.match(stem.split('.', 1)[0]):
         stem = '_' + stem
@@ -701,58 +704,18 @@ def numbered(name, number):
     return name if number == 0 else f'{stem}-{number}{ext}'
 
 
-def _extract(archive, dest, budget, created):
-    written = []
-    names = _BatchNames(dest)
-    for entry in cpio.read_entries(archive):
-        budget.count_member()
-        logging.debug('archive member %r, %d bytes, %s', entry.pathname, entry.size,
-                      'a file' if entry.isfile else 'not a file')
-        # Archive paths are split on "/" alone: a name may itself hold
-        # backslashes. AppleDouble companions ("._name") carry Finder metadata
-        # only, and a Live Photo's metadata only pairs its two files for Photos.
-        leaf = entry.pathname.rsplit('/', 1)[-1]
-        live_photo = live_photo_folder(entry.pathname)
-        if (not entry.isfile or leaf.startswith('._')
-                or (live_photo and leaf == LIVE_PHOTO_METADATA)):
-            continue
-        if budget.output_bytes + entry.size > budget.byte_limit:
-            raise UploadLimitError(
-                f'archive declares more than {budget.byte_limit} output bytes')
-        wanted = safe_name(entry.pathname, 'file')
-        name, output = open_new(dest, names.choose(wanted, live_photo))
-        created.append(name)
-        with output:
-            names.published(name, wanted, live_photo)
-            sink = ExtractedFileWriter(output, budget, name, dest)
-            for block in entry.blocks():
-                sink.write(block)
-        mark_as_downloaded(os.path.join(dest, name))
-        written.append(Stored(name, live_photo))
-    return written
-
-
 def store_upload(raw, dest, tid, receive_budget):
-    """Decode and extract regular files, removing every output on failure."""
-    created = []
+    """Stored and streaming requests must apply the same member rules."""
+    extractor = StreamExtractor(dest, receive_budget.byte_limit)
     try:
-        with tempfile.TemporaryFile(dir=dest) as archive:
-            raw.seek(0)
-            logging.debug('upload %s: body starts with %s', tid, raw.read(8).hex())
-            decoded = decode_dvzip(raw, archive, receive_budget.byte_limit, dest)
-            # The wire copy is no longer needed. Release its blocks before the
-            # extracted files begin consuming space.
-            raw.seek(0)
-            raw.truncate(0)
-            archive.seek(0)
-            logging.info('upload %s: decoded to %d bytes', tid, decoded)
-            return _extract(archive, dest,
-                            ExtractionBudget(receive_budget.byte_limit), created)
-    except Exception:
-        for name in reversed(created):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(dest, name))
-        raise
+        raw.seek(0)
+        while chunk := raw.read(IO_CHUNK_BYTES):
+            extractor.write(chunk)
+        raw.seek(0)
+        raw.truncate(0)
+        return extractor.finish()
+    finally:
+        extractor.abort()
 
 
 def is_web_link(item):
@@ -779,19 +742,106 @@ def store_link(url, dest):
     return Stored(name, identity=_published_identity(target, created))
 
 
+class IncompleteOffer(ValueError):
+    """An accepted item is missing. No part of the batch may be published."""
+
+
+def _apple_double(file):
+    """Validate a bounded AppleDouble entry table, not just the ._ prefix."""
+    size = file.tell()
+    if size < 38:
+        return False
+    file.seek(0)
+    header = file.read(26)
+    if header[:8] not in (b'\x00\x05\x16\x07\x00\x02\x00\x00',
+                          b'\x00\x05\x16\x07\x00\x01\x00\x00'):
+        return False
+    count = int.from_bytes(header[24:26], 'big')
+    start = 26 + 12 * count
+    if not 1 <= count <= 64 or start > size:
+        return False
+    entries = list(struct.iter_unpack('>III', file.read(12 * count)))
+    # Finder information or a resource fork is expected, never a data fork.
+    ids = {entry[0] for entry in entries}
+    if not ids.intersection((2, 9)) or 1 in ids or len(ids) != count:
+        return False
+    for _, offset, length in sorted(entries, key=lambda e: (e[1], e[2])):
+        if offset < start or offset + length > size:
+            return False
+        start = offset + length
+    return True
+
+
+def _key(name):
+    return unicodedata.normalize('NFC', name).casefold()
+
+
+def _offered_leaf(item):
+    return _key(item['FileName'].rsplit('/', 1)[-1])
+
+
+def _validate_offer(offered, paths):
+    """Match before Windows renaming. Each ordinary file can satisfy one item."""
+    if not paths:
+        raise IncompleteOffer()
+    if not offered:
+        return
+    # Consume complete folders first. A component inside a Live Photo
+    # cannot also stand in for a separately offered file of the same name.
+    members = [_key(path).split('/') for path in paths]
+    ordinary = []
+    for item in offered:
+        name = _offered_leaf(item)
+        if item.get('FileIsDirectory') or name.endswith('.pvt'):
+            folder = next((p[:p.index(name) + 1] for p in members if name in p[:-1]), None)
+            if folder is not None:
+                contents = [p[-1] for p in members if p[:len(folder)] == folder and len(p) > len(folder)]
+                if name.endswith('.pvt') and not (any(f.endswith('.mov') for f in contents)
+                        and any(f.endswith(('.jpeg', '.jpg', '.heic', '.heif', '.png', '.dng')) for f in contents)):
+                    raise IncompleteOffer()
+                members = [p for p in members if p[:len(folder)] != folder or len(p) == len(folder)]
+                continue
+            if item.get('FileIsDirectory'):
+                raise IncompleteOffer()
+        ordinary.append(name)
+    remaining = [p[-1] for p in members]
+    unmatched = []
+    for name in ordinary:
+        if name in remaining:
+            remaining.remove(name)
+        else:
+            unmatched.append(name)
+    # iOS can convert camera media for the receiving device. Reserve exact
+    # matches first, so a single JPEG cannot also cover a missing HEIC.
+    for name in unmatched:
+        stem, suffix = os.path.splitext(name)
+        if suffix in ('.heic', '.heif', '.jpg', '.jpeg', '.png', '.dng'):
+            formats = ('.jpg', '.jpeg', '.png', '.heic', '.heif')
+        elif suffix in ('.mov', '.mp4', '.m4v'):
+            formats = ('.mov', '.mp4', '.m4v')
+        else:
+            raise IncompleteOffer()
+        match = next((stem + ext for ext in formats if stem + ext in remaining), None)
+        if match is None:
+            raise IncompleteOffer()
+        remaining.remove(match)
+
+
 class StreamExtractor:
     """Decodes an upload (gzip, or DVZip blocks, around a CPIO archive) and
     stores its regular files while the body arrives. Nothing is staged on
     disk first, so the files are ready as soon as the last byte is in, and
     each byte is written once. Used as the target of read_request_body."""
 
-    def __init__(self, dest, byte_limit, on_progress=None, on_complete=None):
+    def __init__(self, dest, byte_limit, on_progress=None, on_complete=None, *, offered=()):
         self.dest = dest
         self.byte_limit = byte_limit
         self.on_progress = on_progress
         self.on_complete = on_complete
         self.budget = ExtractionBudget(byte_limit)
         self._staged = []
+        self._offered = offered
+        self._companions = set()
         self.decoded = 0    # bytes of the archive so far
         self.wire = 0
         self._framing = None
@@ -861,11 +911,26 @@ class StreamExtractor:
             raise cpio.CpioError('truncated archive: no trailer')
         # All members and the enclosing compressor have now been validated.
         # Only completed files ever acquire a user-visible final name.
+        # Only omit a positively identified *companion* of a file in this
+        # archive. A standalone or explicitly selected ._ file is user data.
+        requested = {_offered_leaf(item) for item in self._offered}
+        paths = {path for _, path, _ in self._staged}
+        publish = []
+        for temporary, path, created in self._staged:
+            folder, sep, leaf = path.rpartition('/')
+            if (temporary in self._companions and _key(leaf) not in requested
+                    and folder + sep + leaf[2:] in paths):
+                os.unlink(temporary)
+                continue
+            publish.append((temporary, path, created))
+        _validate_offer(self._offered, [path for _, path, _ in publish])
         written = []
         names = _BatchNames(self.dest)
         with PUBLISH_LOCK:
             try:
-                for temporary, wanted, live_photo, created in self._staged:
+                for temporary, path, created in publish:
+                    wanted = safe_name(path, 'file')
+                    live_photo = live_photo_folder(path)
                     target = names.choose(wanted, live_photo)
                     mark_as_downloaded(temporary)
                     stored = self._publish(temporary, target)
@@ -902,7 +967,7 @@ class StreamExtractor:
             with contextlib.suppress(OSError):
                 self._output.close()
             self._output = None
-        for temporary, _, _, _ in self._staged:
+        for temporary, _, _ in self._staged:
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
         self._staged.clear()
@@ -1048,15 +1113,14 @@ class StreamExtractor:
         logging.debug('archive member %r, %d bytes', name, size)
         leaf = name.rsplit('/', 1)[-1]
         live_photo = live_photo_folder(name)
-        if (stat.S_ISREG(mode) and not leaf.startswith('._')
-                and not (live_photo and leaf == LIVE_PHOTO_METADATA)):
+        if stat.S_ISREG(mode) and not (live_photo and leaf == LIVE_PHOTO_METADATA):
             if self.budget.output_bytes + size > self.budget.byte_limit:
                 raise UploadLimitError(
                     f'archive declares more than {self.budget.byte_limit} output bytes')
             wanted = safe_name(name, 'file')
-            output = tempfile.NamedTemporaryFile(mode='wb', dir=self.dest,
+            output = tempfile.NamedTemporaryFile(mode='w+b', dir=self.dest,
                                                  prefix='.airdrop-', suffix='.part', delete=False)
-            self._staged.append((output.name, wanted, live_photo, _file_key(output)))
+            self._staged.append((output.name, name, _file_key(output)))
             self._output = output
             self._sink = ExtractedFileWriter(output, self.budget, wanted, self.dest)
         if size == 0:
@@ -1064,6 +1128,8 @@ class StreamExtractor:
 
     def _finish_entry(self):
         if self._output:
+            if self._staged[-1][1].rsplit('/', 1)[-1].startswith('._') and _apple_double(self._output):
+                self._companions.add(self._output.name)
             self._output.close()
             self._output = None
         self._sink = None

@@ -41,7 +41,7 @@ internal sealed class LivePhotoSource : IDisposable
         catch { _movie?.Dispose(); _photo.Dispose(); throw; }
     }
 
-    private static string LocalPath(string path)
+    internal static string LocalPath(string path)
     {
         if (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\' ||
             path.AsSpan(2).Contains(':') || new DriveInfo(path[..3]).DriveType is not (DriveType.Fixed or DriveType.Removable))

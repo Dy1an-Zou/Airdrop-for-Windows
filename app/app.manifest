@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="0.2.0.0" name="winawdl" />
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1" packageName="XiatiaoAirDrop.Explorer" publisher="CN=XiatiaoAirDrop" applicationId="XiatiaoAirDrop" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

@@ -8,5 +8,7 @@
 *.cpp text eol=lf
 *.md text eol=lf
 *.png binary
+*.webp binary
+*.ttf binary
 *.ico binary
 *.aseprite binary

@@ -108,8 +108,13 @@ Run-Case 'AWDL GUID still present under another name is preserved' {
     $script:adapters=@([pscustomobject]@{Name='renamed';InterfaceGuid='2be941ea-a750-450a-ba41-fdd8df0870b6';NetLuid=123})
 } 0 $true
 Run-Case 'No leftover rules' {$script:store=@($script:store[2])} 0
+Run-Case 'Current product labels are recognized' {
+    $script:store[0].DisplayName='Airdrop for Windows TCP'
+    $script:store[1].DisplayName='Airdrop for Windows UDP'
+} 2
+Run-Case 'Swapping port labels must not allow cleanup' {$script:store[0].DisplayName='Airdrop for Windows UDP'} 0 $true
 Run-Case 'Equivalent expanded IPv6 subnet' {foreach($r in $script:store){$r.RemoteAddress=@('fe80::/255.255.255.255.255.255.255.255.0.0.0.0.0.0.0.0')}} 2
-foreach($process in @('winawdl_mt7925','winawdl_radio','awdld')) {
+foreach($process in @('winawdl_mt7925','winawdl_radio','awdld','nekodrop-radio','nekodrop-radio-rtl','nekodrop-radio-mtk','nekodrop-radio-qca')) {
     Run-Case "Live process $process blocks recovery" {$script:processes=@([pscustomobject]@{ProcessName=$process})} 0 $true
 }
 Run-Case 'Live awdl0 blocks recovery' {$script:adapters=@([pscustomobject]@{Name='awdl0';InterfaceGuid='other';NetLuid=123})} 0 $true
@@ -165,6 +170,7 @@ function Run-Configure([string]$name, [scriptblock]$setup, [int]$port = 8771, [i
         Require ($null -eq $errorText -and $result.configured -eq $port) "$name wrong reply ($errorText)"
         Require ((($prompts.ToString().Trim() -split '\s+') -join ',') -ceq 'TCP,UDP') "$name missing ordered permission gates"
         Require (($script:created -join ',') -ceq 'XiatiaoAirDrop-TCP,XiatiaoAirDrop-mDNS') "$name wrong rules"
+        Require ($script:store[1].DisplayName -ceq 'Airdrop for Windows TCP' -and $script:store[2].DisplayName -ceq 'Airdrop for Windows UDP') "$name wrong product labels"
         Require ($script:store[1].LocalPort -eq $port -and $script:store[2].LocalPort -eq 5353) "$name incorrect ports"
     }
     if (-not $reject -or $permits -eq 1) {

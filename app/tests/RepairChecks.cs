@@ -6,11 +6,54 @@ using Winawdl.Xiatiao;
 
 internal static partial class FileInteractionChecks
 {
+    private sealed class TestStartup(bool initial) : ILoginStartup
+    {
+        public bool Reject;
+        public int Writes;
+        private bool _enabled = initial;
+        public bool Enabled
+        {
+            get => _enabled;
+            set
+            {
+                Writes++;
+                if (Reject) throw new UnauthorizedAccessException("Startup fixture");
+                _enabled = value;
+            }
+        }
+    }
+
+    private static void CheckStartupCommit(string root)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(root, "login")).FullName;
+        var prefs = Path.Combine(dir, "settings.json");
+        foreach (var initial in new[] { true, false })
+        {
+            Store.Write(prefs, new Preferences { Name = "Login", Folder = dir, Enabled = false, AutoStart = initial });
+            var startup = new TestStartup(initial);
+            using var model = new AppController(false, dir, new NoRadio(), startup);
+            var block = Directory.CreateDirectory(prefs + ".tmp");
+            try { model.AutoStart = !initial; }
+            finally { block.Delete(); }
+            Require(model.HasError && model.AutoStart == initial && startup.Writes == 0 && startup.Enabled == initial &&
+                Store.LoadPreferences(dir, out _).AutoStart == initial,
+                "Failed preference save leaves Windows startup unchanged " + initial);
+            startup.Reject = true;
+            model.AutoStart = !initial;
+            Require(model.AutoStart == initial && startup.Enabled == initial && Store.LoadPreferences(dir, out _).AutoStart == initial,
+                "Registry refusal rolls back the startup preference " + initial);
+            startup.Reject = false;
+            model.AutoStart = !initial;
+            Require(!model.HasError && model.AutoStart != initial && startup.Enabled != initial && Store.LoadPreferences(dir, out _).AutoStart != initial,
+                "Retry synchronizes Windows startup with the profile " + initial);
+        }
+    }
     private sealed class NoRadio : IRadioControl
     {
         public int Starts;
         public event Action<string,string>? StateChanged;
         public Task StartAsync() { Starts++; return Task.CompletedTask; }
+        public void Fail() => StateChanged?.Invoke("error", "test adapter unavailable");
         public Task StopAsync() { StateChanged?.Invoke("off", "stopped"); return Task.CompletedTask; }
         public void Dispose() { }
     }
@@ -114,6 +157,36 @@ internal static partial class FileInteractionChecks
             using var restarted = new AppController(false, root, new NoRadio());
             Require(!vm.HasError && restarted.DeviceName == "After" && restarted.SaveFolder == other &&
                 state.GetProperty("folder").GetString() == other, "UI, restart and live child agree on the committed settings");
+            var window = new XiatiaoWindow(vm);
+            try
+            {
+                var dispatcher = Dispatcher.CurrentDispatcher;
+                var change = dispatcher.InvokeAsync(() =>
+                {
+                    window.ShowSettings();
+                    var sheet = window.Settings!;
+                    sheet.DeviceField.Text = "First edit";
+                    sheet.SaveName();
+                    sheet.DeviceField.Text = "Last edit";
+                    window.DismissSettings();
+                    window.ShowSettings();
+                    Require(window.Settings!.DeviceField.Text == "Last edit",
+                        "Reopening Settings reflects the latest queued name");
+                    window.DismissSettings();
+                    // The following folder command must run after the name.
+                    return vm.ApplySettingAsync("folder", other);
+                }).Task.Unwrap();
+                var until = DateTime.UtcNow.AddSeconds(15);
+                while (!change.IsCompleted && DateTime.UtcNow < until)
+                    dispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+                if (!change.IsCompleted) throw new TimeoutException("Name queue did not drain");
+                change.GetAwaiter().GetResult();
+                var live = process.ChangeAsync("folder", other).GetAwaiter().GetResult();
+                Require(!vm.HasError && vm.DeviceName == "Last edit" && Store.LoadPreferences(root, out _).Name == "Last edit" &&
+                    live.GetProperty("name").GetString() == "Last edit",
+                    "Rapid rename then close commits the final edit to UI, disk and the receiver");
+            }
+            finally { window.Close(); }
         }
         finally
         {
@@ -122,8 +195,60 @@ internal static partial class FileInteractionChecks
         }
     }
 
+    private static void CheckFileShutdown(string root)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(root, "file-shutdown")).FullName;
+        var still = Path.Combine(dir, "photo.jpg");
+        var clip = Path.Combine(dir, "photo.mov");
+        File.WriteAllText(still, "image");
+        File.WriteAllBytes(clip, new byte[1024 * 1024]);
+        var destination = Directory.CreateDirectory(Path.Combine(dir, "result")).FullName;
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        foreach (var recycle in new[] { false, true })
+        {
+            using var model = new AppController(true);
+            var row = FileIdentity.Capture(still, DateTimeOffset.Now);
+            row.LiveVideo = FileIdentity.Capture(clip, DateTimeOffset.Now);
+            model.Files.Add(row);
+            var window = new XiatiaoWindow(model);
+            using var release = new ManualResetEventSlim();
+            var calls = new List<string>();
+            var task = dispatcher.InvokeAsync(async () =>
+            {
+                var worker = recycle ? window.RecycleRowsAsync([row], file =>
+                {
+                    if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+                    calls.Add(file.FullPath);
+                }) : window.CopyToFolderAsync([row], destination);
+                var exit = model.ShutdownAsync();
+                Require((worker.IsCompleted && !recycle) || (!exit.IsCompleted && model.FileOperationBusy),
+                    "Exit cannot interrupt an active file operation " + recycle);
+                release.Set();
+                Require(await exit && worker.IsCompletedSuccessfully, "File work commits before shutdown " + recycle);
+            }).Task.Unwrap();
+            try
+            {
+                var until = DateTime.UtcNow.AddSeconds(12);
+                while (!task.IsCompleted && DateTime.UtcNow < until)
+                    dispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+                if (!task.IsCompleted) throw new TimeoutException("File work did not drain");
+                task.GetAwaiter().GetResult();
+                if (recycle)
+                    Require(calls.SequenceEqual([still, clip]) && model.Files.Count == 0 && File.Exists(still) && File.Exists(clip),
+                        "Exit waits for both simulated recycle moves and the history update");
+                else
+                    Require(Directory.GetFiles(destination).Length == 2 && File.ReadAllText(Path.Combine(destination, "photo.jpg")) == "image"
+                        && new FileInfo(Path.Combine(destination, "photo.mov")).Length == 1024 * 1024,
+                        "Exit waits for both copied Live Photo components without temporary files");
+            }
+            finally { release.Set(); window.Close(); }
+        }
+    }
+
     private static void CheckRepairs(string root)
     {
+        CheckStartupCommit(root);
+        CheckFileShutdown(root);
         var dir = Directory.CreateDirectory(Path.Combine(root, "repair")).FullName;
         string PathOf(string name) => Path.Combine(dir, name);
         static bool Refused(Action action)

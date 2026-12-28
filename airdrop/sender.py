@@ -3,6 +3,7 @@
 them on the AWDL adapter and uploads files to one of them. The receiver has
 to be visible to everyone."""
 import argparse
+import contextlib
 import http.client
 import logging
 import os
@@ -496,15 +497,17 @@ def deliver(address, port, scope, context, sender_name, files, watch=None):
                            encode_chunked=True)
         watch.uploaded()
         response = connection.getresponse()
-        response.read()
-        watch.checkpoint()
+        # The status line and headers are the final receipt. There is no
+        # response payload to consume on this last, non-reused connection.
         if response.status != 200:
             logging.warning('the receiver refused the upload (status %d)', response.status)
             return REFUSED
         logging.info('sent, at %.1f MB/s', progress.rate())
         return SENT
     finally:
-        connection.close()
+        # A socket cleanup error must not replace the peer's final receipt.
+        with contextlib.suppress(OSError):
+            connection.close()
 
 
 def send(address, port, scope, context, sender_name, files):

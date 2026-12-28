@@ -1,0 +1,50 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- 内容区、窗口底 -->
+    <SolidColorBrush x:Key="WindowBgBrush" Color="#FFFEFEFF" />
+    <!-- 侧栏 -->
+    <SolidColorBrush x:Key="SidebarBgBrush" Color="#FFF1F3F7" />
+    <!-- 正文、标题 -->
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FF20232A" />
+    <!-- 次要文字、说明 -->
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#FF626976" />
+    <!-- 分隔线、描边 -->
+    <SolidColorBrush x:Key="SeparatorBrush" Color="#1C132443" />
+    <!-- 悬停底 -->
+    <SolidColorBrush x:Key="FillHoverBrush" Color="#0D173566" />
+    <!-- 选中底、按下底 -->
+    <SolidColorBrush x:Key="FillSelectedBrush" Color="#1A153E7A" />
+    <!-- 分段控件槽 -->
+    <SolidColorBrush x:Key="SegmentTrackBrush" Color="#FFEBEEF3" />
+    <!-- 分段控件滑块 -->
+    <SolidColorBrush x:Key="SegmentThumbBrush" Color="#FFFFFFFF" />
+    <!-- 普通按钮、输入框 -->
+    <SolidColorBrush x:Key="ControlBgBrush" Color="#FFFFFFFF" />
+    <!-- 按钮描边 -->
+    <SolidColorBrush x:Key="ControlStrokeBrush" Color="#FFC8CDD6" />
+    <!-- 主按钮、选中文件名、进度 -->
+    <SolidColorBrush x:Key="AccentBrush" Color="#FF0867D7" />
+    <!-- 侧栏图标、文字链接、焦点框 -->
+    <SolidColorBrush x:Key="AccentTextBrush" Color="#FF0C60BD" />
+    <!-- 邀请条底 -->
+    <SolidColorBrush x:Key="InviteBgBrush" Color="#FFEEF5FD" />
+    <!-- 异常条底 -->
+    <SolidColorBrush x:Key="WarningBgBrush" Color="#FFFDF3E4" />
+    <!-- 异常图标、失败文字 -->
+    <SolidColorBrush x:Key="WarningTextBrush" Color="#FF96500A" />
+    <!-- 可被发现的状态点 -->
+    <SolidColorBrush x:Key="StatusOnlineBrush" Color="#FF248A3D" />
+    <!-- 删除文件 -->
+    <SolidColorBrush x:Key="DestructiveBrush" Color="#FFC42B1C" />
+    <!-- 菜单、通知、弹出面板 -->
+    <SolidColorBrush x:Key="PopupBgBrush" Color="#F7FCFCFE" />
+    <!-- 窗口轮廓、浮层和输入区域 -->
+    <SolidColorBrush x:Key="WindowStrokeBrush" Color="#FFADB4C0" />
+    <SolidColorBrush x:Key="PanelStrokeBrush" Color="#FFB8BFCB" />
+    <SolidColorBrush x:Key="PanelBgBrush" Color="#FFFAFBFD" />
+    <SolidColorBrush x:Key="PanelFooterBrush" Color="#FFF1F3F7" />
+    <SolidColorBrush x:Key="FieldBgBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="ScrimBrush" Color="#4D17243A" />
+    <SolidColorBrush x:Key="SidebarSelectionBrush" Color="#FFD8E6FB" />
+    <SolidColorBrush x:Key="LabelOnSelectionBrush" Color="#FF113968" />
+</ResourceDictionary>

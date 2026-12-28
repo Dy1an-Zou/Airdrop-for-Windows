@@ -54,7 +54,7 @@ internal static class LivePhotos
         var videos = new HashSet<ReceivedItem>();
         void Pair(ReceivedItem still, ReceivedItem movie, bool bundle)
         {
-            if (paired.Contains(still) || paired.Contains(movie) || !Still(still) || !Movie(movie) ||
+            if (still.BatchId != movie.BatchId || paired.Contains(still) || paired.Contains(movie) || !Still(still) || !Movie(movie) ||
                 !Matches(still, movie, bundle)) return;
             if (bundle && still.LiveGroup == null) still.LiveGroup = movie.LiveGroup = Guid.NewGuid().ToString("N");
             still.LiveVideo = movie;

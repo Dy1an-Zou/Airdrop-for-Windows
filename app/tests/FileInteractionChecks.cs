@@ -17,7 +17,14 @@ internal static partial class FileInteractionChecks
         Directory.CreateDirectory(root);
         try
         {
+            if (args is [_, "--multi-radio", var inputs])
+            {
+                MultiRadioChecks.Run();
+                MultiRadioChecks.VerifyPinnedInputs(inputs);
+                return 0;
+            }
             _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            if (args is [_, "--preview-gallery", var images]) return RenderGallery(root, images);
             if (args.Length == 3 && args[1] == "--probe-live")
             {
                 var rows = JsonSerializer.Deserialize<ReceivedItem[]>(File.ReadAllText(args[2]))!;
@@ -28,16 +35,26 @@ internal static partial class FileInteractionChecks
             }
             LanguageChecks.Check(root, Results);
             Require(RadioBackendChecks.Run() == 0, "Radio profiles and confirmed channel reports");
+            Require(MultiRadioChecks.Run() > 0, "Multi-card PnP, firmware, launch and stop contracts");
             AppChecks.CheckRadioFault(root, Results);
+            CheckReceiveModes(root);
             CheckSending(root);
             CheckDrops(root);
+            CheckExplorer(root);
+            CheckSettingsPanel(root);
+            CheckSendSurface(root);
+            CheckGallery(root);
             CheckDragOut(root);
             CheckRepairs(root);
             CheckLivePhotos(root);
             CheckPerformance(root);
             CheckAlerts(root);
             if (args.Contains("--check-live-receipt")) CheckLiveReceipt(root);
-            if (args.Contains("--loopback")) CheckEngineRecovery(root);
+            if (args.Contains("--loopback"))
+            {
+                CheckEngineRecovery(root);
+                CheckReceiveConsent(root);
+            }
             File.WriteAllText(Path.Combine(root, "checks.json"), JsonSerializer.Serialize(new { passed = true, checks = Results, desktopInputSent = false, radioStarted = false }, new JsonSerializerOptions { WriteIndented = true }));
             Console.WriteLine($"PASS: {Results.Count} checks"); return 0;
         }
@@ -73,6 +90,9 @@ internal static partial class FileInteractionChecks
         Require(sender.IsSending && sender.Files.Count == 2, "Foreign completion cannot clear the active batch");
         Event(id, "finishing");
         Require(sender.IsSending && sender.Files.Count == 2 && notifications == 0, "Upload completion retains files until receiver acknowledgement");
+        sender.CancelCommand.Execute(null);
+        Require(sender.Target is { HasAction: false, IsFinishing: true } && commands.Last().GetProperty("do").GetString() == "send",
+            "Waiting for a receipt disables both the button and cancellation command");
         Event(id, "sent");
         Require(!sender.IsSending && sender.Files.Count == 0 && notifications == 1, "Acknowledged batch automatically leaves the outgoing queue");
         Require(File.ReadAllText(first) == "first payload" && File.ReadAllText(second) == "second payload", "Successful send preserves source files");
@@ -92,6 +112,24 @@ internal static partial class FileInteractionChecks
         id = Start(); sender.SetReady(false);
         Event(id, "sent");
         Require(!sender.IsSending && sender.Files.Count == 1 && notifications == 1, "Connection loss retains the queue and ignores late success");
+        sender.SetReady(true);
+        sender.HandleEvent(JsonSerializer.SerializeToElement(new { @event = "peer", id = "fixture-peer", name = "Fixture" }));
+        sender.SelectedPeer = sender.Peers.Single();
+        id = Start();
+        sender.CancelCommand.Execute(null);
+        Event(id, "finishing");
+        Event(id, "sent");
+        Require(sender.Target?.WasSent == true && sender.Files.Count == 0 && notifications == 2,
+            "Successful receipt wins a cancellation race");
+        sender.AddFiles([second]);
+        id = Start();
+        Event(id, "finishing");
+        Event(id, "unknown");
+        Require(!sender.IsSending && sender.Target is { DeliveryUnknown: true, HasAction: false } &&
+                sender.StatusText == L.T("已上传，送达状态未知") && !sender.CanSend && notifications == 2,
+            "Unconfirmed delivery never pretends to be a cancellation or invites an immediate retry");
+        sender.DismissSelection();
+        Require(sender.Files.Count == 0 && File.Exists(second), "Dismiss unconfirmed delivery without keeping a stale draft");
     }
 
     private static DataObject FileData(params string[] files) => new(DataFormats.FileDrop, files);

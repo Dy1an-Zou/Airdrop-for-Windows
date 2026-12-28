@@ -1,0 +1,29 @@
+<Window x:Class="Winawdl.Xiatiao.InvitationWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Winawdl.Xiatiao"
+        WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True" Background="Transparent"
+        Title="{local:Loc '隔空投送'}" ShowActivated="False" ShowInTaskbar="False" Topmost="True"
+        Width="364" SizeToContent="Height" FontFamily="{x:Static local:DesktopTheme.Font}" FontSize="13"
+        Foreground="{DynamicResource TextPrimaryBrush}" TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale">
+    <Window.Resources><ResourceDictionary Source="UiStyles.xaml"/></Window.Resources>
+    <Border Background="{DynamicResource PopupBgBrush}" CornerRadius="12" BorderThickness="1" BorderBrush="{DynamicResource PanelStrokeBrush}">
+        <StackPanel>
+            <DockPanel Margin="13,7,7,0">
+                <Button DockPanel.Dock="Right" Click="CloseClicked" Style="{StaticResource QuietButton}" Width="24" Height="24" ToolTip="{local:Loc '关闭'}"
+                        AutomationProperties.Name="{local:Loc '关闭'}" Content="×" FontSize="16"/>
+                <Image x:Name="Mark" Height="16" Width="16" Margin="0,0,6,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <TextBlock Text="{x:Static local:L.ProductName}" Style="{StaticResource SecondaryText}" FontSize="11"/>
+            </DockPanel>
+            <local:TransferStrip x:Name="Strip" Visibility="Collapsed"/>
+            <StackPanel x:Name="ReceiptPanel" Visibility="Collapsed" Margin="14,6,14,14">
+                <TextBlock x:Name="ReceiptTitle" FontWeight="SemiBold"/>
+                <TextBlock x:Name="ReceiptDetail" Style="{StaticResource SecondaryText}" Margin="0,2,0,9"/>
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Style="{StaticResource ActionButton}" Content="{local:Loc '打开'}" Click="OpenClicked" AutomationProperties.Name="{local:Loc '打开 Airdrop for Windows'}"/>
+                    <StackPanel x:Name="Thumbnails" Background="Transparent" Orientation="Horizontal" Height="58" Margin="0,0,8,0"
+                                PreviewMouseLeftButtonDown="BeginDrag" PreviewMouseMove="DragReceipt" ClipToBounds="True"/>
+                </DockPanel>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

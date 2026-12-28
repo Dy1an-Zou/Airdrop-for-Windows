@@ -2,245 +2,695 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:Winawdl.Xiatiao"
-        Title="Airdrop for Windows" Width="860" Height="900" MinWidth="640" MinHeight="720"
-        Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}"
-        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14"
-        WindowStartupLocation="CenterScreen" UseLayoutRounding="True" SnapsToDevicePixels="True" SizeChanged="WindowSizeChanged">
+        Title="{x:Static local:L.ProductName}" Width="860" Height="720" MinWidth="640" MinHeight="480"
+        WindowStartupLocation="CenterScreen" FontFamily="{x:Static local:DesktopTheme.Font}" FontSize="13"
+        Background="{DynamicResource WindowBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}"
+        TextOptions.TextFormattingMode="Ideal" TextOptions.TextRenderingMode="Grayscale"
+        SizeChanged="WindowSizeChanged" UseLayoutRounding="True">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="48" ResizeBorderThickness="5" GlassFrameThickness="1" CornerRadius="8" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
     <Window.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries><ResourceDictionary Source="UiStyles.xaml"/></ResourceDictionary.MergedDictionaries>
-            <ControlTemplate x:Key="LiveBadge" TargetType="ContentControl">
-                <local:LivePhotoPreview Background="Transparent">
-                    <Button HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4" Cursor="Hand" FocusVisualStyle="{StaticResource KeyboardFocus}"
-                            AutomationProperties.Name="{local:Loc '播放或停止实况照片'}" ToolTip="{local:Loc '点击播放，或按住缩略图预览实况照片'}">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border x:Name="Badge" Background="#D5292923" Padding="7,3" CornerRadius="10">
-                                    <StackPanel Orientation="Horizontal">
-                                        <Path x:Name="Play" Data="M0,0 L7,4 L0,8 Z" Fill="White" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                        <TextBlock Text="{local:Loc '实况'}" Foreground="White" FontSize="11" FontWeight="SemiBold"/>
-                                    </StackPanel>
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Badge" Property="Background" Value="{StaticResource AccentBrush}"/></Trigger>
-                                    <DataTrigger Binding="{Binding IsPlaying, RelativeSource={RelativeSource AncestorType=local:LivePhotoPreview}}" Value="True">
-                                        <Setter TargetName="Play" Property="Data" Value="M0,0 H8 V8 H0 Z"/>
-                                    </DataTrigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
-                </local:LivePhotoPreview>
+    <Style x:Key="SideChoice" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Margin" Value="0,0,0,1"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
+        <Setter Property="Template"><Setter.Value>
+            <ControlTemplate TargetType="RadioButton">
+                <Border x:Name="Plate" Background="Transparent" CornerRadius="6" Padding="8,0">
+                    <ContentPresenter VerticalAlignment="Center"/>
+                </Border>
+                <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Plate" Property="Background" Value="{DynamicResource FillHoverBrush}"/></Trigger>
+                    <Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="Plate" Property="Background" Value="{DynamicResource SidebarSelectionBrush}"/>
+                        <Setter Property="Foreground" Value="{DynamicResource LabelOnSelectionBrush}"/>
+                        <Setter Property="FontWeight" Value="Medium"/>
+                    </Trigger>
+                </ControlTemplate.Triggers>
             </ControlTemplate>
-            <Style x:Key="OptionalLivePreview" TargetType="ContentControl">
-                <Setter Property="Focusable" Value="False"/>
-                <Setter Property="IsTabStop" Value="False"/>
-                <Setter Property="Template" Value="{x:Null}"/>
-                <Setter Property="Visibility" Value="Collapsed"/>
-                <Style.Triggers>
-                    <DataTrigger Binding="{Binding IsLivePhoto}" Value="True">
-                        <Setter Property="Template" Value="{StaticResource LiveBadge}"/>
-                        <Setter Property="Visibility" Value="Visible"/>
-                    </DataTrigger>
-                </Style.Triggers>
-            </Style>
-        </ResourceDictionary>
-    </Window.Resources>
-    <Window.InputBindings>
-        <KeyBinding Key="S" Modifiers="Control" Command="{Binding SaveNameCommand}"/>
-        <KeyBinding Key="O" Modifiers="Control" Command="{Binding OpenFolderCommand}"/>
-    </Window.InputBindings>
-    <Grid Margin="28,22,28,22">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <Grid Margin="0,0,0,22">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <Image x:Name="BrandLogo" Width="52" Height="52" Margin="0,0,13,0" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
-            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                <TextBlock Text="Airdrop for Windows" FontSize="23" FontWeight="SemiBold"/>
-            </StackPanel>
-            <ComboBox x:Name="LanguagePicker" Grid.Column="2" ItemsSource="{Binding LanguageOptions}" DisplayMemberPath="Name" SelectedValuePath="Code"
-                      SelectedValue="{Binding Language, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="104" Height="32" Padding="8,4" Margin="12,0,8,0"
-                      FontSize="13" VerticalAlignment="Center" VerticalContentAlignment="Center" Background="{StaticResource SurfaceBrush}"
-                      Foreground="{StaticResource InkBrush}" BorderBrush="{StaticResource LineBrush}" FocusVisualStyle="{StaticResource KeyboardFocus}"
-                      ToolTip="{local:Loc '界面语言'}" AutomationProperties.Name="{local:Loc '界面语言'}"/>
-            <Button Grid.Column="3" Content="{local:Loc '关于'}" Click="AboutClicked" Style="{StaticResource QuietButton}" VerticalAlignment="Center" AutomationProperties.Name="{local:Loc '关于 Airdrop for Windows'}"/>
+        </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="ViewButton" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Padding" Value="0"/>
+    </Style>
+    <Style x:Key="Symbol" TargetType="Path">
+        <Setter Property="Stroke" Value="{DynamicResource AccentTextBrush}"/>
+        <Setter Property="StrokeThickness" Value="1.3"/>
+        <Setter Property="StrokeLineJoin" Value="Round"/>
+        <Setter Property="StrokeStartLineCap" Value="Round"/>
+        <Setter Property="StrokeEndLineCap" Value="Round"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="Width" Value="14"/>
+        <Setter Property="Height" Value="14"/>
+    </Style>
+    <Style x:Key="CommandSymbol" TargetType="Path" BasedOn="{StaticResource Symbol}">
+        <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+    </Style>
+    <Style x:Key="DiscoveryDot" TargetType="Ellipse">
+        <Setter Property="Fill" Value="{DynamicResource TextSecondaryBrush}"/>
+        <Setter Property="Height" Value="6"/><Setter Property="Width" Value="6"/>
+        <Style.Triggers><DataTrigger Binding="{Binding Discoverable}" Value="True"><Setter Property="Fill" Value="{DynamicResource StatusOnlineBrush}"/></DataTrigger></Style.Triggers>
+    </Style>
+    <Style x:Key="SectionLabel" TargetType="TextBlock" BasedOn="{StaticResource SecondaryText}">
+        <Setter Property="FontWeight" Value="Medium"/><Setter Property="FontSize" Value="11"/>
+    </Style>
+    <Style x:Key="PeerIcon" TargetType="Path" BasedOn="{StaticResource Symbol}">
+        <Setter Property="Data" Value="M4,1 H10 Q11,1 11,2 V12 Q11,13 10,13 H4 Q3,13 3,12 V2 Q3,1 4,1 Z M6,11 H8"/>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding Kind}" Value="Mac"><Setter Property="Data" Value="M1,2 H13 V10 H1 Z M7,10 V13 M5,13 H9"/></DataTrigger>
+            <DataTrigger Binding="{Binding Kind}" Value="iPad"><Setter Property="Data" Value="M2,1 H12 V13 H2 Z M6,11 H8"/></DataTrigger>
+        </Style.Triggers>
+    </Style>
+<local:GalleryShortName x:Key="GalleryShortName"/>
+<DataTemplate x:Key="GalleryBatchTemplate">
+    <Grid Background="{DynamicResource WindowBgBrush}">
+        <Grid Margin="20,0,16,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" MaxWidth="240"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="{Binding Sender}" ToolTip="{Binding Sender}" FontSize="13" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Grid.Column="1" Text="{Binding Time}" FontSize="12" Margin="8,0,4,0" TextTrimming="CharacterEllipsis"
+                       Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+            <Button Grid.Column="2" Style="{StaticResource QuietButton}" Content="{Binding DragLabel}" FontSize="11"
+                    Padding="4,0" MinWidth="0" Height="24" MinHeight="0" FontWeight="Normal" Cursor="Hand"
+                    Foreground="{DynamicResource TextSecondaryBrush}" ToolTip="{local:Loc '单击选中这批文件，拖动可复制到别处'}"
+                    Click="GalleryBatchClicked" PreviewMouseLeftButtonDown="GalleryBatchPressed" PreviewMouseMove="GalleryBatchMove"/>
         </Grid>
+    </Grid>
+</DataTemplate>
 
-        <Border Grid.Row="1" Style="{StaticResource PanelSurface}" Padding="22,20">
-            <StackPanel>
-                <Grid Margin="0,0,18,12">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <StackPanel Margin="0,0,20,0">
-                        <WrapPanel>
-                            <TextBlock Text="{Binding StatusText}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                            <TextBlock Text="{Binding ChannelText}" Style="{StaticResource SecondaryText}" Margin="12,4,0,0" VerticalAlignment="Center"/>
-                        </WrapPanel>
-                        <TextBlock Text="{Binding StatusDetail}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Margin="0,6,0,0"/>
-                    </StackPanel>
-                    <ToggleButton x:Name="AirDropSwitch" Grid.Column="1" IsChecked="{Binding IsEnabled, Mode=TwoWay}" Style="{StaticResource Switch}"
-                                  VerticalAlignment="Center" AutomationProperties.Name="{local:Loc 'AirDrop 开关'}" ToolTip="{local:Loc '开启或关闭 AirDrop'}"/>
-                    <!-- Match the settings viewport, including its scrollbar gutter. -->
-                    <Border Grid.Column="2" Width="{DynamicResource {x:Static SystemParameters.VerticalScrollBarWidthKey}}">
-                        <Border.Style><Style TargetType="Border">
-                            <Setter Property="Visibility" Value="Collapsed"/>
-                            <Style.Triggers><MultiDataTrigger>
-                                <MultiDataTrigger.Conditions>
-                                    <Condition Binding="{Binding ElementName=SettingsScroller, Path=Visibility}" Value="Visible"/>
-                                    <Condition Binding="{Binding ElementName=SettingsScroller, Path=ComputedVerticalScrollBarVisibility}" Value="Visible"/>
-                                </MultiDataTrigger.Conditions>
-                                <Setter Property="Visibility" Value="Visible"/>
-                            </MultiDataTrigger></Style.Triggers>
-                        </Style></Border.Style>
+<ControlTemplate x:Key="GalleryLiveBadge" TargetType="ContentControl">
+    <local:LivePhotoPreview Background="Transparent" ClipToBounds="True">
+        <Button HorizontalAlignment="Left" VerticalAlignment="Top" Cursor="Hand" Focusable="True"
+                AutomationProperties.Name="{local:Loc '播放或停止实况照片'}" ToolTip="{local:Loc '点击播放，或按住缩略图预览实况照片'}">
+            <Button.Style>
+                <Style TargetType="Button">
+                    <Setter Property="Margin" Value="4"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding ViewIndex, RelativeSource={RelativeSource AncestorType=local:ReceivedListBox}}" Value="3">
+                            <Setter Property="Margin" Value="0"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Button.Style>
+            <Button.Template>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Badge" Background="#99000000" Height="18" Padding="3,0" CornerRadius="9">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Grid Width="12" Height="12">
+                                <Ellipse Stroke="White" StrokeThickness="1" StrokeDashArray="1 1.4"/>
+                                <Ellipse Margin="2.4" Stroke="White" StrokeThickness="1"/>
+                                <Ellipse Margin="4.5" Fill="White"/>
+                                <Path x:Name="Stop" Data="M3,3 H9 V9 H3 Z" Fill="White" Visibility="Collapsed"/>
+                            </Grid>
+                            <TextBlock x:Name="LiveLabel" Margin="4,0,3,0" FontSize="11" Text="{local:Loc '实况'}"
+                                       Foreground="White" Visibility="Collapsed" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Badge" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                        </Trigger>
+                        <DataTrigger Binding="{Binding IsPlaying, RelativeSource={RelativeSource AncestorType=local:LivePhotoPreview}}" Value="True">
+                            <Setter TargetName="Stop" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding ViewIndex, RelativeSource={RelativeSource AncestorType=local:ReceivedListBox}}" Value="0">
+                            <Setter TargetName="LiveLabel" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="Badge" Property="Padding" Value="4,0"/>
+                        </DataTrigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Button.Template>
+        </Button>
+    </local:LivePhotoPreview>
+</ControlTemplate>
+<Style x:Key="GalleryOptionalLive" TargetType="ContentControl">
+    <Setter Property="Focusable" Value="False"/>
+    <Setter Property="IsTabStop" Value="False"/>
+    <Setter Property="Template" Value="{x:Null}"/>
+    <Setter Property="Visibility" Value="Collapsed"/>
+    <Style.Triggers>
+        <DataTrigger Binding="{Binding IsLivePhoto}" Value="True">
+            <Setter Property="Template" Value="{StaticResource GalleryLiveBadge}"/>
+            <Setter Property="Visibility" Value="Visible"/>
+        </DataTrigger>
+    </Style.Triggers>
+</Style>
+
+<Style x:Key="GalleryContainer" TargetType="ListBoxItem">
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="Margin" Value="0"/>
+    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+    <Setter Property="ToolTip" Value="{Binding FullPath}"/>
+    <Setter Property="AutomationProperties.Name" Value="{Binding FileName}"/>
+    <Setter Property="Template">
+        <Setter.Value>
+            <ControlTemplate TargetType="ListBoxItem">
+                <Grid Background="Transparent">
+                    <ContentPresenter/>
+                    <Border x:Name="KeyboardRing" BorderThickness="1" CornerRadius="6" IsHitTestVisible="False"/>
+                </Grid>
+                <ControlTemplate.Triggers>
+                    <MultiTrigger>
+                        <MultiTrigger.Conditions>
+                            <Condition Property="IsKeyboardFocused" Value="True"/>
+                            <Condition Property="IsSelected" Value="False"/>
+                        </MultiTrigger.Conditions>
+                        <Setter TargetName="KeyboardRing" Property="BorderBrush" Value="{DynamicResource AccentTextBrush}"/>
+                    </MultiTrigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+        <DataTrigger Binding="{Binding Available}" Value="False">
+            <Setter Property="ToolTip" Value="{local:Loc '文件已移动或删除'}"/>
+            <Setter Property="AutomationProperties.HelpText" Value="{local:Loc '文件已移动或删除'}"/>
+        </DataTrigger>
+    </Style.Triggers>
+</Style>
+<DataTemplate x:Key="GalleryTile">
+    <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="17"/></Grid.RowDefinitions>
+        <Border x:Name="Plate" Margin="0,0,0,3" Padding="6,5" CornerRadius="6">
+            <local:GalleryArtwork x:Name="Picture" Source="{Binding Thumbnail}" Kind="{Binding Kind}" RenderOptions.BitmapScalingMode="HighQuality">
+                <ContentControl Style="{StaticResource GalleryOptionalLive}"/>
+            </local:GalleryArtwork>
+        </Border>
+        <Border x:Name="Missing" Visibility="Collapsed" Background="{DynamicResource WarningBgBrush}" CornerRadius="4"
+                HorizontalAlignment="Center" VerticalAlignment="Bottom" Padding="3,1" Margin="2,0,2,7">
+            <TextBlock Text="{local:Loc '文件已移动或删除'}" FontSize="10" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource WarningTextBrush}"/>
+        </Border>
+        <Border Grid.Row="1" x:Name="Caption" CornerRadius="4" Padding="5,0" HorizontalAlignment="Center">
+            <TextBlock x:Name="NameLabel" Text="{Binding FileName}" Foreground="{DynamicResource TextPrimaryBrush}"
+                       FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        </Border>
+    </Grid>
+    <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding ViewIndex, RelativeSource={RelativeSource AncestorType=local:ReceivedListBox}}" Value="2">
+            <Setter TargetName="Caption" Property="Padding" Value="3,0"/>
+            <Setter TargetName="NameLabel" Property="Text" Value="{Binding FileName, Converter={StaticResource GalleryShortName}}"/>
+            <Setter TargetName="NameLabel" Property="FontSize" Value="11"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource FillHoverBrush}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource FillSelectedBrush}"/>
+            <Setter TargetName="Caption" Property="Background" Value="{DynamicResource AccentBrush}"/>
+            <Setter TargetName="NameLabel" Property="Foreground" Value="White"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Available}" Value="False">
+            <Setter TargetName="Missing" Property="Visibility" Value="Visible"/>
+            <Setter TargetName="Picture" Property="Opacity" Value="0.4"/>
+        </DataTrigger>
+    </DataTemplate.Triggers>
+</DataTemplate>
+
+<DataTemplate x:Key="GalleryRow">
+    <Border x:Name="Band" Padding="10,0" CornerRadius="5" TextElement.Foreground="{DynamicResource TextSecondaryBrush}">
+        <Grid VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/><ColumnDefinition Width="108"/><ColumnDefinition Width="92"/><ColumnDefinition Width="62"/>
+            </Grid.ColumnDefinitions>
+            <DockPanel Margin="0,0,8,0" LastChildFill="False">
+                <local:GalleryArtwork x:Name="Icon" Width="24" Margin="0,0,8,0" Height="19" HorizontalAlignment="Left" RenderOptions.BitmapScalingMode="HighQuality"
+                                      Source="{Binding Thumbnail}" Kind="{Binding Kind}">
+                    <ContentControl Style="{StaticResource GalleryOptionalLive}"/>
+                </local:GalleryArtwork>
+                <TextBlock x:Name="RowName" FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}"
+                           Text="{Binding FileName}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="LiveHint" FontSize="11" Text="{local:Loc '实况'}" Visibility="Collapsed"
+                           VerticalAlignment="Center" Margin="8,0,0,0" TextTrimming="CharacterEllipsis"/>
+                <TextBlock FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           Text="{Binding Thumbnail.(local:GalleryVideo.Duration), FallbackValue=''}"/>
+            </DockPanel>
+            <TextBlock Grid.Column="1" FontSize="12" Text="{Binding SenderName, TargetNullValue=—}" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="2" FontSize="12" Text="{Binding TimeText}" TextTrimming="CharacterEllipsis" Margin="0,0,4,0" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="3" FontSize="12" Text="{Binding SizeText}" TextTrimming="CharacterEllipsis" TextAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+    </Border>
+    <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding (ItemsControl.AlternationIndex), RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="1">
+            <Setter TargetName="Band" Property="Background" Value="{DynamicResource FillHoverBrush}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding IsLivePhoto}" Value="True">
+            <Setter TargetName="LiveHint" Property="Visibility" Value="Visible"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Available}" Value="False">
+            <Setter TargetName="Icon" Property="Opacity" Value="0.4"/>
+            <Setter TargetName="LiveHint" Property="Text" Value="{local:Loc '文件已移动或删除'}"/>
+            <Setter TargetName="LiveHint" Property="Visibility" Value="Visible"/>
+            <Setter TargetName="RowName" Property="Foreground" Value="{DynamicResource WarningTextBrush}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+            <Setter TargetName="Band" Property="Background" Value="{DynamicResource FillSelectedBrush}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+            <Setter TargetName="Band" Property="Background" Value="{DynamicResource AccentBrush}"/>
+            <Setter TargetName="Band" Property="TextElement.Foreground" Value="White"/>
+            <Setter TargetName="RowName" Property="Foreground" Value="White"/>
+        </DataTrigger>
+    </DataTemplate.Triggers>
+</DataTemplate>
+
+<Style x:Key="GalleryColumn" TargetType="Button" BasedOn="{StaticResource QuietButton}">
+    <Setter Property="FontSize" Value="11"/>
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="Height" Value="24"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="HorizontalContentAlignment" Value="Left"/>
+    <Setter Property="Cursor" Value="Hand"/>
+</Style>
+
+<Style x:Key="GalleryMenuItem" TargetType="MenuItem">
+    <Setter Property="FontFamily" Value="{x:Static local:DesktopTheme.Font}"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+    <Setter Property="Template">
+        <Setter.Value>
+            <ControlTemplate TargetType="MenuItem">
+                <Border x:Name="MenuHighlight" Height="26" CornerRadius="5" Padding="10,0" Background="Transparent">
+                    <Grid VerticalAlignment="Center">
+                        <ContentPresenter ContentSource="Header" Margin="0,0,12,0"/>
+                        <Path x:Name="SubArrow" Visibility="Collapsed" Data="M0,0 L4,4 0,8" HorizontalAlignment="Right"
+                              Stroke="{TemplateBinding Foreground}" StrokeThickness="1.2" VerticalAlignment="Center"/>
+                        <Popup x:Name="PART_Popup" Placement="Right" AllowsTransparency="True" Focusable="False"
+                               IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                            <Border CornerRadius="8" Background="{DynamicResource WindowBgBrush}" BorderBrush="{DynamicResource SeparatorBrush}"
+                                    BorderThickness="1" Padding="4" MinWidth="177">
+                                <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </Border>
+                        </Popup>
+                    </Grid>
+                </Border>
+                <ControlTemplate.Triggers>
+                    <Trigger Property="HasItems" Value="True">
+                        <Setter TargetName="SubArrow" Property="Visibility" Value="Visible"/>
+                    </Trigger>
+                    <Trigger Property="IsHighlighted" Value="True">
+                        <Setter TargetName="MenuHighlight" Property="Background" Value="{DynamicResource AccentBrush}"/>
+                        <Setter Property="Foreground" Value="White"/>
+                    </Trigger>
+                    <Trigger Property="IsEnabled" Value="False">
+                        <Setter TargetName="MenuHighlight" Property="Opacity" Value="0.48"/>
+                    </Trigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+</Style>
+<Style x:Key="GalleryMenu" TargetType="ContextMenu">
+    <Setter Property="OverridesDefaultStyle" Value="True"/>
+    <Setter Property="HasDropShadow" Value="False"/>
+    <Setter Property="HorizontalOffset" Value="-9"/>
+    <Setter Property="VerticalOffset" Value="-6"/>
+    <Setter Property="Template">
+        <Setter.Value>
+            <ControlTemplate TargetType="ContextMenu">
+                <Grid Margin="10,6,10,14">
+                    <Border Background="{DynamicResource PopupBgBrush}" CornerRadius="8">
+                        <Border.Effect><DropShadowEffect Color="Black" BlurRadius="18" Direction="270" ShadowDepth="4" Opacity="0.24"/></Border.Effect>
+                    </Border>
+                    <Border Background="{DynamicResource PopupBgBrush}" BorderBrush="{DynamicResource SeparatorBrush}"
+                            BorderThickness="1" CornerRadius="8" Padding="4" MinWidth="200">
+                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
                     </Border>
                 </Grid>
-                <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,0,0,8"/>
-                <Button x:Name="SettingsButton" Content="{local:Loc '收起设置'}" Click="SettingsClicked" Style="{StaticResource QuietButton}"
-                        HorizontalAlignment="Left" Padding="0,4" MinHeight="28" AutomationProperties.Name="{local:Loc '展开或收起设置'}"/>
-                <ScrollViewer x:Name="SettingsScroller" MaxHeight="180" Margin="0,10,0,0"
-                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                <StackPanel Margin="0,0,18,22">
-                <Grid Style="{StaticResource SettingsOnly}">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="112"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                    <Label Content="{local:Loc 'AirDrop 名称'}" Target="{Binding ElementName=DeviceNameField}" Padding="0" VerticalAlignment="Center" Foreground="{StaticResource InkBrush}"/>
-                    <TextBox x:Name="DeviceNameField" Grid.Column="1" Text="{Binding DeviceName, UpdateSourceTrigger=PropertyChanged}" MaxLength="64"
-                             Style="{StaticResource InputField}" AutomationProperties.Name="{local:Loc 'AirDrop 名称'}" Margin="0,0,10,0"/>
-                    <Button Grid.Column="2" Content="{local:Loc '保存'}" Command="{Binding SaveNameCommand}" Style="{StaticResource ActionButton}" MinWidth="72"/>
-                    <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{local:Loc '这是附近设备会看到的名字。'}" Style="{StaticResource SecondaryText}" Margin="1,6,0,15"/>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+</Style>
+<Style x:Key="GalleryScrollPage" TargetType="RepeatButton">
+    <Setter Property="Focusable" Value="False"/>
+    <Setter Property="Template">
+        <Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent"/></ControlTemplate></Setter.Value>
+    </Setter>
+</Style>
+<Style x:Key="GalleryScroll" TargetType="ScrollBar">
+    <Setter Property="Width" Value="8"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="Template">
+        <Setter.Value>
+            <ControlTemplate TargetType="ScrollBar">
+                <Track x:Name="PART_Track" IsDirectionReversed="True" Orientation="Vertical">
+                    <Track.DecreaseRepeatButton>
+                        <RepeatButton Style="{StaticResource GalleryScrollPage}" Command="ScrollBar.PageUpCommand"/>
+                    </Track.DecreaseRepeatButton>
+                    <Track.Thumb>
+                        <Thumb>
+                            <Thumb.Template>
+                                <ControlTemplate TargetType="Thumb">
+                                    <Border Background="Transparent">
+                                        <Border CornerRadius="3" Margin="1,2,2,2" Background="{DynamicResource TextSecondaryBrush}"/>
+                                    </Border>
+                                </ControlTemplate>
+                            </Thumb.Template>
+                        </Thumb>
+                    </Track.Thumb>
+                    <Track.IncreaseRepeatButton>
+                        <RepeatButton Style="{StaticResource GalleryScrollPage}" Command="ScrollBar.PageDownCommand"/>
+                    </Track.IncreaseRepeatButton>
+                </Track>
+                <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="False"><Setter Property="Opacity" Value="0.32"/></Trigger>
+                    <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0"/></Trigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate>
+        </Setter.Value>
+    </Setter>
+</Style>
+        </ResourceDictionary>
+    </Window.Resources>
+    <Grid x:Name="ShellFrame" Background="{DynamicResource WindowBgBrush}">
+    <Grid x:Name="RootLayout" Background="{DynamicResource WindowBgBrush}">
+        <Grid.ColumnDefinitions><ColumnDefinition x:Name="SideWidth" Width="192"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="52"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Border x:Name="Sidebar" Grid.RowSpan="4" Margin="8,8,0,8" CornerRadius="10"
+                Background="{DynamicResource SidebarBgBrush}" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness=".5">
+            <DockPanel Margin="7,5">
+                <Grid DockPanel.Dock="Top" Height="45" Margin="2,0,3,10" ToolTip="{Binding StatusDetail}">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="37"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                    <Image x:Name="BrandLogo" Width="31" Height="31" HorizontalAlignment="Left" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DeviceName}" FontWeight="SemiBold" ToolTip="{Binding DeviceName}"/>
+                        <DockPanel Margin="0,1,0,0">
+                            <Ellipse Style="{StaticResource DiscoveryDot}" Margin="0,0,5,0"/>
+                            <TextBlock Text="{Binding DiscoveryText}" Style="{StaticResource SecondaryText}" FontSize="11"/>
+                        </DockPanel>
+                    </StackPanel>
                 </Grid>
-                <Grid Style="{StaticResource SettingsOnly}" Margin="0,0,0,17">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="112"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock Text="{local:Loc '储存位置'}" VerticalAlignment="Center"/>
-                    <TextBox Grid.Column="1" Text="{Binding SaveFolder, Mode=OneWay}" IsReadOnly="True" Style="{StaticResource InputField}"
-                             Margin="0,0,10,0" ToolTip="{Binding SaveFolder}" AutomationProperties.Name="{local:Loc '文件储存位置'}"/>
-                    <Button Grid.Column="2" Content="{local:Loc '更改'}" Command="{Binding BrowseFolderCommand}" Style="{StaticResource ActionButton}" MinWidth="72"/>
-                </Grid>
-                <Grid Style="{StaticResource IdleOnly}">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <StackPanel><TextBlock Text="{local:Loc '开机自启动'}"/><TextBlock Text="{local:Loc '登录后隐藏在托盘，关闭窗口也会继续接收。'}" Style="{StaticResource SecondaryText}" Margin="0,4,16,0" TextWrapping="Wrap"/></StackPanel>
-                    <ToggleButton x:Name="AutoStartSwitch" Grid.Column="1" IsChecked="{Binding AutoStart, Mode=TwoWay}" Style="{StaticResource Switch}" VerticalAlignment="Center" AutomationProperties.Name="{local:Loc '开机自启动'}"/>
-                </Grid>
+                <Button x:Name="SettingsButton" DockPanel.Dock="Bottom" Style="{StaticResource QuietButton}"
+                        Height="30" HorizontalContentAlignment="Left" Click="SettingsClicked" Padding="8,0" Margin="0,4,0,0"
+                        Foreground="{DynamicResource TextPrimaryBrush}" AutomationProperties.Name="{local:Loc '设置'}">
+                    <StackPanel Orientation="Horizontal">
+                        <Path Style="{StaticResource CommandSymbol}" Stroke="{DynamicResource TextSecondaryBrush}" Margin="0,0,9,0"
+                              Data="M1,4 H7 M11,4 H13 M1,10 H3 M7,10 H13 M7,4 A2,2 0 1 1 11,4 A2,2 0 1 1 7,4 M3,10 A2,2 0 1 1 7,10 A2,2 0 1 1 3,10"/>
+                        <TextBlock Text="{local:Loc '设置'}"/>
+                    </StackPanel>
+                </Button>
+                <StackPanel DockPanel.Dock="Top">
+                    <TextBlock Text="{local:Loc '收到的'}" Style="{StaticResource SectionLabel}" Margin="8,2,0,5"/>
+                <RadioButton x:Name="Category0" Tag="0" GroupName="Categories" Style="{StaticResource SideChoice}" Checked="CategoryChecked" AutomationProperties.Name="{local:Loc '全部'}">
+                    <DockPanel>
+                        <Path Data="M1,8 L3,2 H11 L13,8 V12 H1 Z M1,8 H5 L6,10 H8 L9,8 H13" Style="{StaticResource Symbol}" Margin="0,0,9,0"/>
+                        <TextBlock x:Name="Count0" DockPanel.Dock="Right" Style="{StaticResource SecondaryText}" FontSize="11" FontWeight="Normal"/>
+                        <TextBlock Text="{local:Loc '全部'}"/>
+                    </DockPanel>
+                </RadioButton>
+                <RadioButton x:Name="Category1" Tag="1" GroupName="Categories" Style="{StaticResource SideChoice}" Checked="CategoryChecked" AutomationProperties.Name="{local:Loc '照片'}">
+                    <DockPanel>
+                        <Path Data="M1,2 H13 V12 H1 Z M1,10 L5,6 L8,9 L10,7 L13,10 M10,4.5 a.7,.7 0 1 0 .1,0" Style="{StaticResource Symbol}" Margin="0,0,9,0"/>
+                        <TextBlock x:Name="Count1" DockPanel.Dock="Right" Style="{StaticResource SecondaryText}" FontSize="11" FontWeight="Normal"/>
+                        <TextBlock Text="{local:Loc '照片'}"/>
+                    </DockPanel>
+                </RadioButton>
+                <RadioButton x:Name="Category2" Tag="2" GroupName="Categories" Style="{StaticResource SideChoice}" Checked="CategoryChecked" AutomationProperties.Name="{local:Loc '视频'}">
+                    <DockPanel>
+                        <Path Data="M1,3 H9 V11 H1 Z M9,6 L13,4 V10 L9,8" Style="{StaticResource Symbol}" Margin="0,0,9,0"/>
+                        <TextBlock x:Name="Count2" DockPanel.Dock="Right" Style="{StaticResource SecondaryText}" FontSize="11" FontWeight="Normal"/>
+                        <TextBlock Text="{local:Loc '视频'}"/>
+                    </DockPanel>
+                </RadioButton>
+                <RadioButton x:Name="Category3" Tag="3" GroupName="Categories" Style="{StaticResource SideChoice}" Checked="CategoryChecked" AutomationProperties.Name="{local:Loc '文件'}">
+                    <DockPanel>
+                        <Path Data="M3,1 H8 L12,5 V13 H3 Z M8,1 V5 H12" Style="{StaticResource Symbol}" Margin="0,0,9,0"/>
+                        <TextBlock x:Name="Count3" DockPanel.Dock="Right" Style="{StaticResource SecondaryText}" FontSize="11" FontWeight="Normal"/>
+                        <TextBlock Text="{local:Loc '文件'}"/>
+                    </DockPanel>
+                </RadioButton>
+                <RadioButton x:Name="Category4" Tag="4" GroupName="Categories" Style="{StaticResource SideChoice}" Checked="CategoryChecked" AutomationProperties.Name="{local:Loc '链接'}">
+                    <DockPanel>
+                        <Path Data="M6,5 L9,2 A2.5,2.5 0 0 1 12,5 L9,8 M8,9 L5,12 A2.5,2.5 0 0 1 2,9 L5,6 M5,9 L9,5" Style="{StaticResource Symbol}" Margin="0,0,9,0"/>
+                        <TextBlock x:Name="Count4" DockPanel.Dock="Right" Style="{StaticResource SecondaryText}" FontSize="11" FontWeight="Normal"/>
+                        <TextBlock Text="{local:Loc '链接'}"/>
+                    </DockPanel>
+                </RadioButton>
+                    <DockPanel Margin="8,13,0,2">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource QuietButton}" Click="RefreshPeersClicked"
+                                IsEnabled="{Binding Sender.IsReady}" ToolTip="{local:Loc '重新搜索'}" AutomationProperties.Name="{local:Loc '重新搜索'}">
+                            <Path Style="{StaticResource CommandSymbol}" Data="M12,6 A5,5 0 1 0 12,9 M12,2 V6 H8"/>
+                        </Button>
+                        <TextBlock Text="{local:Loc '附近设备'}" Style="{StaticResource SectionLabel}"/>
+                    </DockPanel>
                 </StackPanel>
-                </ScrollViewer>
-            </StackPanel>
-        </Border>
-
-        <Border x:Name="ErrorBanner" Grid.Row="2" Background="#FBEDE7" BorderBrush="#D8A796" BorderThickness="1" CornerRadius="8" Padding="14,6,6,6" Margin="0,12,0,0"
-                Visibility="{Binding HasError, Converter={StaticResource BoolVisibility}}">
-            <DockPanel>
-                <Button x:Name="DismissErrorButton" DockPanel.Dock="Right" Command="{Binding DismissErrorCommand}"
-                        Content="×" FontSize="18" Style="{StaticResource QuietButton}" Padding="9,2" MinWidth="32" MinHeight="32"
-                        Margin="8,0,0,0" VerticalAlignment="Top" ToolTip="{local:Loc '关闭提示'}" AutomationProperties.Name="{local:Loc '关闭提示'}"/>
-                <ScrollViewer MaxHeight="88" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding ErrorText}" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Assertive"/>
-                </ScrollViewer>
+                <Grid>
+                    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                        <ItemsControl ItemsSource="{Binding Sender.Peers}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Tag="SendPeer" Click="SendToPeerClicked" HorizontalContentAlignment="Stretch" Height="29"
+                                            Padding="8,0" Foreground="{DynamicResource TextPrimaryBrush}"
+                                            ToolTip="{Binding Model}" AutomationProperties.Name="{Binding Name}">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource QuietButton}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsFileDragOver, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                        <Setter Property="BorderThickness" Value="1"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                        <DockPanel>
+                                            <Path Style="{StaticResource PeerIcon}" Margin="0,0,9,0"/>
+                                            <TextBlock DockPanel.Dock="Right" FontSize="11" MaxWidth="62" Text="{Binding CompactActivityText}">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock" BasedOn="{StaticResource SecondaryText}">
+                                                        <Style.Triggers><DataTrigger Binding="{Binding HasFailed}" Value="True"><Setter Property="Foreground" Value="{DynamicResource WarningTextBrush}"/></DataTrigger></Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                            <TextBlock Text="{Binding Name}"/>
+                                        </DockPanel>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                    <TextBlock x:Name="PeerHint" VerticalAlignment="Top" TextWrapping="Wrap" Margin="8,4,7,0" FontSize="11" Style="{StaticResource SecondaryText}" IsHitTestVisible="False"/>
+                </Grid>
             </DockPanel>
         </Border>
-
-        <!-- Incoming transfer progress. -->
-        <ScrollViewer Grid.Row="3" MaxHeight="176" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,12,0,0">
-            <ScrollViewer.Style><Style TargetType="ScrollViewer"><Style.Triggers><DataTrigger Binding="{Binding Pending.Count}" Value="0"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></ScrollViewer.Style>
-            <ItemsControl ItemsSource="{Binding Pending}">
-                <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                        <Border Background="{StaticResource AccentSoftBrush}" BorderBrush="#D7C19B" BorderThickness="1" CornerRadius="10" Padding="16,14" Margin="0,0,0,8">
-                                <StackPanel>
-                                    <TextBlock Text="{Binding Sender}" FontWeight="SemiBold" FontSize="15" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock Text="{Binding Description}" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                    <TextBlock Text="{Binding ProgressText}" Style="{StaticResource SecondaryText}" Margin="0,5,0,0" TextWrapping="Wrap"/>
-                                    <ProgressBar Maximum="100" Value="{Binding Progress, Mode=OneWay}" Style="{StaticResource TransferProgress}" Margin="0,9,0,0"
-                                                 Visibility="{Binding IsTransferring, Converter={StaticResource BoolVisibility}}" AutomationProperties.Name="{local:Loc '接收进度'}"/>
-                                </StackPanel>
-                        </Border>
-                    </DataTemplate>
-                </ItemsControl.ItemTemplate>
-            </ItemsControl>
-        </ScrollViewer>
-
-        <Border Grid.Row="4" Style="{StaticResource PanelSurface}" Margin="0,20,0,0" Padding="20,16,12,12">
-            <Grid>
-                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                <Grid Margin="0,0,8,12">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="{local:Loc '已接收'}" FontSize="17" FontWeight="SemiBold"/>
-                        <TextBlock Text="{Binding FileCountText}" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" Margin="10,2,0,0"/>
+        <Grid Grid.Column="1" Margin="20,0,0,0">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Button x:Name="MiniSettings" Visibility="Collapsed" WindowChrome.IsHitTestVisibleInChrome="True"
+                    Style="{StaticResource QuietButton}" Click="SettingsClicked" ToolTip="{local:Loc '设置'}" Margin="-8,0,6,0"
+                    Padding="4,0" Height="34" AutomationProperties.Name="{local:Loc '设置'}">
+                <DockPanel>
+                    <Image Source="{Binding ElementName=BrandLogo,Path=Source}" Width="23" Height="25"/>
+                    <Ellipse Style="{StaticResource DiscoveryDot}" Margin="2,0,3,0"/>
+                    <TextBlock x:Name="MiniName" Text="{Binding DeviceName}" MaxWidth="76" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                </DockPanel>
+            </Button>
+            <Border Grid.Column="1" x:Name="AirDropSwitch" Background="{DynamicResource SegmentTrackBrush}" Height="28" Padding="2" Width="208"
+                    CornerRadius="8" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True">
+                <UniformGrid Rows="1" Columns="3">
+                    <RadioButton x:Name="AlwaysOption" GroupName="Mode" Style="{StaticResource SegmentOption}"
+                                 Content="{local:Loc '始终允许'}" IsChecked="{Binding AlwaysMode,Mode=TwoWay}" IsEnabled="{Binding CanChooseMode}"/>
+                    <RadioButton x:Name="AskOption" GroupName="Mode" Style="{StaticResource SegmentOption}"
+                                 Content="{local:Loc '每次询问'}" IsChecked="{Binding AskMode,Mode=TwoWay}" IsEnabled="{Binding CanChooseMode}"/>
+                    <RadioButton x:Name="OffOption" GroupName="Mode" Style="{StaticResource SegmentOption}"
+                                 Content="{local:Loc '彻底关闭'}" IsChecked="{Binding OffMode,Mode=TwoWay}"/>
+                </UniformGrid>
+            </Border>
+            <Grid Grid.Column="3" x:Name="TitleActions" WindowChrome.IsHitTestVisibleInChrome="True">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition/><ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="42"/><ColumnDefinition Width="42"/><ColumnDefinition Width="42"/>
+                </Grid.ColumnDefinitions>
+                <UniformGrid Rows="1" Columns="4" x:Name="ViewControls" VerticalAlignment="Center">
+                    <Button x:Name="View0" Tag="0" Click="ViewClicked" Style="{StaticResource ViewButton}" ToolTip="{local:Loc '大图标'}" AutomationProperties.Name="{local:Loc '大图标'}">
+                        <Path Style="{StaticResource CommandSymbol}" Data="M2,2 H12 V12 H2 Z"/>
+                    </Button>
+                    <Button x:Name="View1" Tag="1" Click="ViewClicked" Style="{StaticResource ViewButton}" ToolTip="{local:Loc '中图标'}" AutomationProperties.Name="{local:Loc '中图标'}">
+                        <Path Style="{StaticResource CommandSymbol}" Data="M1.5,1.5 h4 v4 h-4 Z M8.5,1.5 h4 v4 h-4 Z M1.5,8.5 h4 v4 h-4 Z M8.5,8.5 h4 v4 h-4 Z"/>
+                    </Button>
+                    <Button x:Name="View2" Tag="2" Click="ViewClicked" Style="{StaticResource ViewButton}" ToolTip="{local:Loc '小图标'}" AutomationProperties.Name="{local:Loc '小图标'}">
+                        <Path Style="{StaticResource CommandSymbol}" Data="M1,1 h1.5 v1.5 h-1.5 Z M1,6 h1.5 v1.5 h-1.5 Z M1,11 h1.5 v1.5 h-1.5 Z M6,1 h1.5 v1.5 h-1.5 Z M6,6 h1.5 v1.5 h-1.5 Z M6,11 h1.5 v1.5 h-1.5 Z M11,1 h1.5 v1.5 h-1.5 Z M11,6 h1.5 v1.5 h-1.5 Z M11,11 h1.5 v1.5 h-1.5 Z"/>
+                    </Button>
+                    <Button x:Name="View3" Tag="3" Click="ViewClicked" Style="{StaticResource ViewButton}" ToolTip="{local:Loc '列表'}" AutomationProperties.Name="{local:Loc '列表'}">
+                        <Path Style="{StaticResource CommandSymbol}" Data="M1,2 h1 M5,2 H13 M1,7 h1 M5,7 H13 M1,12 h1 M5,12 H13"/>
+                    </Button>
+                </UniformGrid>
+                <Button Grid.Column="1" x:Name="SendButton" Style="{StaticResource PrimaryButton}" Click="SendClicked" Height="27" Padding="7,0"
+                        Margin="10,0,9,0" AutomationProperties.Name="{local:Loc '发送'}" ToolTip="{local:Loc '发送'}">
+                    <StackPanel Orientation="Horizontal">
+                        <Path Style="{StaticResource CommandSymbol}" Data="M1,5 L13,1 L9,13 L6,8 Z M6,8 L13,1"/>
+                        <TextBlock x:Name="SendLabel" Text="{local:Loc '发送'}" Margin="6,0,0,0"/>
                     </StackPanel>
-                    <Button Grid.Column="1" Content="{local:Loc '打开文件夹'}" Command="{Binding OpenFolderCommand}" Style="{StaticResource QuietButton}"/>
-                    <Button Grid.Column="2" Content="{local:Loc '发送文件'}" Click="SendClicked" Style="{StaticResource PrimaryButton}" Margin="7,0,0,0" AutomationProperties.Name="{local:Loc '发送文件到 Apple 设备'}"/>
-                </Grid>
-                <TextBlock x:Name="FileSelectionSummary" Grid.Row="1" Text="{local:Loc '空白处框选 · 文件可拖出 · 拖入文件发送'}" Style="{StaticResource SecondaryText}" Margin="1,0,8,11" TextWrapping="Wrap"/>
-                <AdornerDecorator Grid.Row="2">
-                <local:ReceivedListBox x:Name="FileList" ItemsSource="{Binding Files}" SelectionMode="Extended" local:FileMarqueeSelection.Enabled="True"
-                         Background="Transparent" BorderThickness="0" Padding="0,3,5,0"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.CanContentScroll="True" ItemContainerStyle="{StaticResource FileSelectionTile}"
-                         VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
-                         SelectionChanged="FileSelectionChanged" PreviewMouseRightButtonDown="FileRightButtonDown"
-                         MouseDoubleClick="FileDoubleClicked" PreviewKeyDown="FileKeyDown"
-                         AutomationProperties.Name="{local:Loc '已接收文件，多选列表'}">
-                    <ListBox.ContextMenu>
-                        <ContextMenu Opened="FileMenuOpened">
-                            <MenuItem x:Name="OpenFileMenu" Header="{local:Loc '打开'}" Click="OpenSelectedClicked" InputGestureText="Enter"/>
-                            <MenuItem x:Name="RevealFileMenu" Header="{local:Loc '在文件夹中显示'}" Click="RevealSelectedClicked"/>
-                            <Separator/>
-                            <MenuItem x:Name="CopyFilesMenu" Header="{local:Loc '复制文件'}" Click="CopySelectedClicked" InputGestureText="Ctrl+C"/>
-                            <MenuItem x:Name="CopyStillsMenu" Header="{local:Loc '仅复制静态照片'}" Click="CopyStillsClicked" Visibility="Collapsed"/>
-                            <MenuItem x:Name="CopyPathsMenu" Header="{local:Loc '复制路径'}" Click="CopyPathsClicked" InputGestureText="Ctrl+Shift+C"/>
-                            <MenuItem x:Name="CopyToMenu" Header="{local:Loc '复制到…'}" Click="CopyToClicked"/>
-                            <Separator/>
-                            <MenuItem x:Name="ConfirmFilesMenu" Header="{local:Loc '重新确认文件'}" Click="ConfirmFilesClicked"/>
-                            <MenuItem x:Name="RemoveHistoryMenu" Header="{local:Loc '从记录中移除'}" Click="RemoveSelectedClicked"/>
-                            <MenuItem x:Name="RecycleFilesMenu" Header="{local:Loc '移到回收站…'}" Click="RecycleSelectedClicked" InputGestureText="Delete"/>
-                        </ContextMenu>
-                    </ListBox.ContextMenu>
-                        <ListBox.ItemsPanel><ItemsPanelTemplate><local:ShelfPanel/></ItemsPanelTemplate></ListBox.ItemsPanel>
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                        <StackPanel>
-                                            <Border Height="76" Background="#EEEEE7" CornerRadius="4" ClipToBounds="True">
-                                                <Grid>
-                                                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                                                        <TextBlock Text="{Binding Kind}" FontSize="18" FontWeight="SemiBold" TextAlignment="Center" Foreground="{StaticResource MutedBrush}"/>
-                                                        <TextBlock Text="{local:Loc '文件'}" FontSize="11" TextAlignment="Center" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0"/>
-                                                    </StackPanel>
-                                                    <Image Source="{Binding Thumbnail}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality">
-                                                        <Image.Style><Style TargetType="Image"><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Opacity" Value="0.45"/></DataTrigger></Style.Triggers></Style></Image.Style>
-                                                    </Image>
-                                                    <ContentControl Style="{StaticResource OptionalLivePreview}"/>
-                                                </Grid>
-                                            </Border>
-                                            <TextBlock Text="{Binding FileName}" FontSize="13" FontWeight="Medium" TextTrimming="CharacterEllipsis" Margin="0,7,0,0"/>
-                                            <TextBlock Text="{Binding SizeText}" Style="{StaticResource SecondaryText}" Margin="0,2,0,0"/>
-                                            <Grid Margin="0,2,0,0">
-                                            <TextBlock Text="{Binding TimeText}" TextTrimming="CharacterEllipsis">
-                                                <TextBlock.Style><Style TargetType="TextBlock" BasedOn="{StaticResource SecondaryText}"><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
-                                            </TextBlock>
-                                            <TextBlock Text="{local:Loc '文件已移动或删除'}" Foreground="{StaticResource ErrorBrush}" FontSize="11">
-                                                <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Available}" Value="False"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style>
-                                            </TextBlock>
-                                            </Grid>
-                                        </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                </local:ReceivedListBox>
-                </AdornerDecorator>
-                <StackPanel Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20,24,20,35" IsHitTestVisible="False">
-                    <StackPanel.Style><Style TargetType="StackPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Files.Count}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></StackPanel.Style>
-                    <TextBlock Text="{local:Loc '文件会落在这里'}" FontSize="19" FontWeight="Medium" TextAlignment="Center"/>
-                    <TextBlock Text="{local:Loc '在 iPhone 的分享菜单中选择 AirDrop，&#x0a;点这台电脑，文件会自动保存到这里。'}" Style="{StaticResource SecondaryText}"
-                               TextAlignment="Center" LineHeight="21" Margin="0,10,0,0" TextWrapping="Wrap"/>
-                </StackPanel>
+                </Button>
+                <Button Grid.Column="2" Style="{StaticResource CaptionButton}" Click="MinimizeClicked" AutomationProperties.Name="{local:Loc '最小化'}" ToolTip="{local:Loc '最小化'}">
+                    <Path Style="{StaticResource CommandSymbol}" StrokeThickness="1" Data="M2,7 H12"/>
+                </Button>
+                <Button Grid.Column="3" Style="{StaticResource CaptionButton}" Click="MaximizeClicked" AutomationProperties.Name="{local:Loc '最大化或还原'}" ToolTip="{local:Loc '最大化或还原'}">
+                    <Path x:Name="MaximizeIcon" Style="{StaticResource CommandSymbol}" Data="M2.5,2.5 H11.5 V11.5 H2.5 Z" StrokeThickness="1"/>
+                </Button>
+                <Button Grid.Column="4" x:Name="WindowCloseButton" Tag="Close" Style="{StaticResource CaptionButton}" Click="CloseClicked" AutomationProperties.Name="{local:Loc '关闭'}" ToolTip="{local:Loc '关闭'}">
+                    <Path Style="{StaticResource CommandSymbol}" Data="M2.5,2.5 L11.5,11.5 M11.5,2.5 L2.5,11.5" StrokeThickness="1"/>
+                </Button>
             </Grid>
-        </Border>
-        <Grid Grid.Row="5" Margin="2,12,0,0">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <TextBlock Text="{local:Loc '关闭窗口后，软件会留在托盘。'}" Style="{StaticResource SecondaryText}" VerticalAlignment="Center"/>
-            <Button Grid.Column="1" Content="{local:Loc '清空记录'}" Click="ClearHistoryClicked" Style="{StaticResource QuietButton}" FontSize="12" Padding="9,4" MinHeight="28" ToolTip="{local:Loc '只清除列表记录，不删除已接收的文件'}"/>
         </Grid>
+        <StackPanel Grid.Column="1" Grid.Row="1">
+            <local:TransferStrip x:Name="Incoming" Visibility="Collapsed"/>
+            <Border x:Name="OffBanner" Visibility="Collapsed" Background="{DynamicResource SidebarBgBrush}" MinHeight="60" Padding="20,8">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Click="EnableClicked" Content="{local:Loc '打开接收'}" Style="{StaticResource ActionButton}" Margin="12,0,0,0" IsEnabled="{Binding CanChooseMode}"/>
+                    <Path Style="{StaticResource Symbol}" Data="M7,0 V6 M3,3 A6,6 0 1 0 11,3" Stroke="{DynamicResource TextSecondaryBrush}" Margin="0,0,12,0"/>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="{local:Loc '收发已彻底关闭'}" FontWeight="SemiBold"/>
+                        <TextBlock Text="{local:Loc '附近设备看不到这台电脑。已收到的文件还能照常使用。'}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </StackPanel>
+        <Border Grid.Column="1" Grid.Row="2" x:Name="ErrorBanner" Background="{DynamicResource WarningBgBrush}" Padding="20,9,12,9"
+                Visibility="{Binding HasError, Converter={StaticResource BoolVisibility}}">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="DismissErrorButton" Command="{Binding DismissErrorCommand}" Style="{StaticResource QuietButton}"
+                        Content="×" Width="30" Height="30" FontSize="16" Margin="8,0,0,0" AutomationProperties.Name="{local:Loc '关闭'}"/>
+                <TextBlock Text="{Binding ErrorText}" Foreground="{DynamicResource WarningTextBrush}" TextWrapping="Wrap" MaxHeight="74" ToolTip="{Binding ErrorText}"/>
+            </DockPanel>
+        </Border>
+        <Grid Grid.Row="3" Grid.Column="1">
+<Grid x:Name="GallerySurface" PreviewMouseWheel="GalleryWheel">
+    <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="30"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Height="28" Margin="10,0" Padding="10,0" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource SeparatorBrush}">
+        <Border.Style>
+            <Style TargetType="Border">
+                <Setter Property="Visibility" Value="Collapsed"/>
+                <Style.Triggers>
+                    <MultiDataTrigger>
+                        <MultiDataTrigger.Conditions>
+                            <Condition Binding="{Binding ViewIndex, ElementName=FileList}" Value="3"/>
+                            <Condition Binding="{Binding HasItems, ElementName=FileList}" Value="True"/>
+                        </MultiDataTrigger.Conditions>
+                        <Setter Property="Visibility" Value="Visible"/>
+                    </MultiDataTrigger>
+                </Style.Triggers>
+            </Style>
+        </Border.Style>
+        <Grid x:Name="GalleryColumns">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/><ColumnDefinition Width="108"/><ColumnDefinition Width="92"/><ColumnDefinition Width="62"/>
+            </Grid.ColumnDefinitions>
+            <Button x:Name="GallerySortName" Style="{StaticResource GalleryColumn}" Tag="name" Click="GallerySortClicked"/>
+            <Button x:Name="GallerySortFrom" Style="{StaticResource GalleryColumn}" Grid.Column="1" Tag="from" Click="GallerySortClicked"/>
+            <Button x:Name="GallerySortTime" Style="{StaticResource GalleryColumn}" Grid.Column="2" Tag="time" Click="GallerySortClicked"/>
+            <Button x:Name="GallerySortSize" Style="{StaticResource GalleryColumn}" Grid.Column="3" Tag="size" Click="GallerySortClicked" HorizontalContentAlignment="Right" Padding="0,0,4,0"/>
+        </Grid>
+    </Border>
+
+    <AdornerDecorator Grid.Row="1">
+        <local:ReceivedListBox x:Name="FileList" SelectionMode="Extended" local:FileMarqueeSelection.Enabled="True"
+                Background="Transparent" BorderThickness="0" Padding="0" AlternationCount="2"
+                ScrollViewer.VerticalScrollBarVisibility="Visible" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                ScrollViewer.CanContentScroll="True" ItemContainerStyle="{StaticResource GalleryContainer}"
+                VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                SelectionChanged="FileSelectionChanged" PreviewMouseRightButtonDown="FileRightButtonDown"
+                ContextMenuOpening="FileContextOpening" MouseDoubleClick="FileDoubleClicked" PreviewKeyDown="FileKeyDown"
+                AutomationProperties.Name="{local:Loc '已接收文件，多选列表'}">
+            <ListBox.Template>
+                <ControlTemplate TargetType="{x:Type local:ReceivedListBox}">
+                    <ScrollViewer x:Name="PART_ScrollViewer" Focusable="False" CanContentScroll="True" Background="Transparent"
+                                  VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled">
+                        <ScrollViewer.Template>
+                            <ControlTemplate TargetType="ScrollViewer">
+                                <Grid Background="{TemplateBinding Background}">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/></Grid.ColumnDefinitions>
+                                    <ScrollContentPresenter x:Name="PART_ScrollContentPresenter" CanContentScroll="{TemplateBinding CanContentScroll}"
+                                                            Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"/>
+                                    <ScrollBar x:Name="PART_VerticalScrollBar" Grid.Column="1" Orientation="Vertical" Style="{StaticResource GalleryScroll}"
+                                               Maximum="{TemplateBinding ScrollableHeight}" ViewportSize="{TemplateBinding ViewportHeight}" Value="{TemplateBinding VerticalOffset}"/>
+                                </Grid>
+                            </ControlTemplate>
+                        </ScrollViewer.Template>
+                        <ItemsPresenter/>
+                    </ScrollViewer>
+                </ControlTemplate>
+            </ListBox.Template>
+            <ListBox.ContextMenu>
+                <ContextMenu Opened="FileMenuOpened" Style="{StaticResource GalleryMenu}">
+                    <ContextMenu.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.MergedDictionaries><local:ThemePalette/></ResourceDictionary.MergedDictionaries>
+                            <Style TargetType="MenuItem" BasedOn="{StaticResource GalleryMenuItem}"/>
+                        </ResourceDictionary>
+                    </ContextMenu.Resources>
+                    <MenuItem x:Name="OpenFileMenu" Header="{local:Loc '打开'}" Click="OpenSelectedClicked" InputGestureText="Enter"/>
+                    <MenuItem x:Name="RevealFileMenu" Header="{local:Loc '在文件夹中显示'}" Click="RevealSelectedClicked"/>
+                    <MenuItem x:Name="CopyFilesMenu" Header="{local:Loc '复制'}" Click="CopySelectedClicked" InputGestureText="Ctrl+C"/>
+                    <MenuItem x:Name="CopyStillsMenu" Header="{local:Loc '仅复制静态照片'}" Click="CopyStillsClicked" Visibility="Collapsed"/>
+                    <MenuItem x:Name="SendFilesMenu" Header="{local:Loc '隔空投送'}" Click="SendFilesClicked"/>
+                    <MenuItem Header="{local:Loc '更多操作'}" ItemContainerStyle="{StaticResource GalleryMenuItem}">
+                        <MenuItem x:Name="CopyPathsMenu" Header="{local:Loc '复制路径'}" Click="CopyPathsClicked" InputGestureText="Ctrl+Shift+C"/>
+                        <MenuItem x:Name="CopyToMenu" Header="{local:Loc '复制到…'}" Click="CopyToClicked"/>
+                        <MenuItem x:Name="ConfirmFilesMenu" Header="{local:Loc '重新确认文件'}" Click="ConfirmFilesClicked"/>
+                    </MenuItem>
+                    <Separator>
+                        <Separator.Template>
+                            <ControlTemplate TargetType="Separator"><Border Height="1" Margin="10,5" Background="{DynamicResource SeparatorBrush}"/></ControlTemplate>
+                        </Separator.Template>
+                    </Separator>
+                    <MenuItem x:Name="RemoveHistoryMenu" Header="{local:Loc '移除记录，保留文件'}" Click="RemoveSelectedClicked" InputGestureText="Delete"/>
+                    <MenuItem x:Name="RecycleFilesMenu" Header="{local:Loc '删除文件…'}" Click="RecycleSelectedClicked" InputGestureText="Shift+Delete">
+                        <MenuItem.Style>
+                            <Style TargetType="MenuItem" BasedOn="{StaticResource GalleryMenuItem}">
+                                <Setter Property="Foreground" Value="{DynamicResource DestructiveBrush}"/>
+                            </Style>
+                        </MenuItem.Style>
+                    </MenuItem>
+                </ContextMenu>
+            </ListBox.ContextMenu>
+            <ListBox.ItemsPanel><ItemsPanelTemplate><local:ShelfPanel/></ItemsPanelTemplate></ListBox.ItemsPanel>
+        </local:ReceivedListBox>
+    </AdornerDecorator>
+    <local:GalleryHeaders x:Name="GalleryHeadings" Grid.Row="1" ClipToBounds="True" Margin="0,0,8,0" IsEnabled="{Binding IsEnabled, ElementName=FileList}"/>
+    <Border Grid.Row="2" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0" Padding="20,0,13,0">
+        <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBlock x:Name="FileSelectionSummary" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" FontSize="11"
+                       Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+            <Button Grid.Column="1" Style="{StaticResource QuietButton}" Padding="5,0" Height="24" MinHeight="0" MinWidth="0" Cursor="Hand"
+                    Foreground="{DynamicResource TextSecondaryBrush}" ToolTip="{Binding SaveFolder}" AutomationProperties.Name="{local:Loc '打开文件夹'}"
+                    Command="{Binding OpenFolderCommand}">
+                <StackPanel Orientation="Horizontal">
+                    <Path Data="M1,2 Q1,1 2,1 H5 L6.5,2.5 H11 Q12,2.5 12,3.5 V9 Q12,10 11,10 H2 Q1,10 1,9 Z"
+                          Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                    <TextBlock Text="{local:Loc '打开文件夹'}" FontSize="11" FontWeight="Normal" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Button>
+        </Grid>
+    </Border>
+</Grid>
+            <StackPanel x:Name="EmptyView" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="16,0,16,30" IsHitTestVisible="False">
+                <Image Source="{Binding ElementName=BrandLogo,Path=Source}" Width="98" Height="108" Margin="0,0,0,13" RenderOptions.BitmapScalingMode="HighQuality"/>
+                <TextBlock x:Name="EmptyTitle" FontWeight="SemiBold" FontSize="15" TextAlignment="Center" Margin="0,0,0,5"/>
+                <TextBlock x:Name="EmptyDetail" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="390" TextAlignment="Center" LineHeight="19"/>
+            </StackPanel>
+        </Grid>
+        <local:SendSurface x:Name="SendOverlay" Grid.RowSpan="4" Grid.ColumnSpan="2" Panel.ZIndex="50"/>
+    </Grid>
+        <ContentControl x:Name="SettingsHost" Visibility="Collapsed" IsTabStop="False" Focusable="False"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                        WindowChrome.IsHitTestVisibleInChrome="True"/>
+        <Border x:Name="WindowEdge" CornerRadius="8" BorderThickness="1" BorderBrush="{DynamicResource WindowStrokeBrush}"
+                IsHitTestVisible="False" SnapsToDevicePixels="True"/>
     </Grid>
 </Window>

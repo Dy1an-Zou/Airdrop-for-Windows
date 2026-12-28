@@ -5,6 +5,10 @@
     <AssemblyName>Xiatiao.FileInteractionChecks</AssemblyName>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../XiatiaoAirDrop.csproj"/></ItemGroup>
+  <Target Name="CheckMultiRadio" AfterTargets="Build" Condition="'$(RadioInputRoot)' != ''">
+    <Exec Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot; --multi-radio &quot;$(RadioInputRoot)&quot;" />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)/RadioInventoryChecks.ps1&quot;" />
+  </Target>
   <Target Name="CheckFileInteractions" AfterTargets="Build" Condition="'$(RunFileInteractionChecks)' == 'true'">
     <Exec Command="dotnet &quot;$(TargetDir)XiatiaoAirDrop.dll&quot; --xiatiao-host-check" />
     <Exec Command="dotnet &quot;$(TargetDir)XiatiaoAirDrop.dll&quot; --xiatiao-ui-check &quot;$(TargetDir)checks/ui&quot;" />
@@ -20,6 +24,7 @@
     <Exec Condition="'$(CheckReceiverRoot)' == ''" Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot;" />
     <Exec Condition="'$(LivePhotoProbe)' != ''" Command="dotnet &quot;$(TargetPath)&quot; &quot;$(TargetDir)checks&quot; --probe-live &quot;$(LivePhotoProbe)&quot;" />
     <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/receiver_speed_checks.py&quot; -v" />
+    <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/consent_engine_checks.py&quot; -v" />
     <Exec Condition="'$(CheckReceiverRoot)' != ''" Command="&quot;$(TargetDir)python/python.exe&quot; -B &quot;$(MSBuildProjectDirectory)/receiver_repair_checks.py&quot; &quot;$(TargetDir)checks/repair/send.json&quot; -v" />
     <Exec Condition="'$(CheckFirewallRecovery)' == 'true'" Command="pwsh -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)/FirewallRecoveryChecks.ps1&quot;" />
   </Target>

@@ -4,7 +4,8 @@
     <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable><ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>XiatiaoAirDrop</AssemblyName><RootNamespace>Winawdl.Xiatiao</RootNamespace>
-    <StartupObject>Winawdl.Xiatiao.Program</StartupObject><Version>0.2.14</Version>
+    <StartupObject>Winawdl.Xiatiao.Program</StartupObject><Version>0.2.19</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <Authors>Dy1an-Zou</Authors><Product>Airdrop for Windows</Product><AssemblyTitle>Airdrop for Windows</AssemblyTitle><Description>Airdrop for Windows</Description>
     <ApplicationIcon>assets/xiatiao-airdrop.ico</ApplicationIcon>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems><EnableDefaultPageItems>false</EnableDefaultPageItems>
@@ -18,7 +19,10 @@
     <Page Include="src/Xiatiao/*.xaml"/>
     <EmbeddedResource Include="src/Xiatiao/Strings.*.en.json" WithCulture="false"/>
     <EmbeddedResource Include="src/Xiatiao/FirewallRecovery.ps1" LogicalName="Winawdl.Xiatiao.FirewallRecovery.ps1"/>
+    <EmbeddedResource Include="src/Xiatiao/RadioBundle.json" LogicalName="Winawdl.Xiatiao.RadioBundle.json"/>
+    <EmbeddedResource Include="src/Xiatiao/RadioInventory.ps1" LogicalName="Winawdl.Xiatiao.RadioInventory.ps1"/>
     <Content Include="assets/xiatiao-airdrop.png;assets/xiatiao-airdrop.ico" CopyToOutputDirectory="PreserveNewest"/>
     <Content Include="licenses/**/*" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="assets/fonts/*.ttf" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
   </ItemGroup>
 </Project>
