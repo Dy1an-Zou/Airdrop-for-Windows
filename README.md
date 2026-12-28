@@ -10,7 +10,9 @@
 
 </div>
 
-> **Airdrop for Windows 0.2.19 仅提供源码。** 运行需要一块专用无线网卡和匹配的实验驱动。
+> **[下载 0.2.19 安装程序（Windows x64）](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64-Setup.exe)** · [安装说明与校验值](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.19)
+>
+> 实验预览版仅适用于已配置 r36 实验驱动的专用 MT7925 PCIe。安装程序不安装网卡驱动。绿联 CM448 不适用。
 
 ## 从 iPhone 发到电脑
 
@@ -62,13 +64,17 @@
 
 ## 获取 0.2.19
 
-当前代码在 `main` 分支。装好 .NET SDK 10 后，在仓库根目录构建桌面应用。
+[双击安装（EXE）](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64-Setup.exe) · [脚本安装（ZIP）](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64.zip) · [安装、卸载与校验](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.19)
+
+两种安装方式包含同一套程序，任选一种。请先[核对网卡和驱动](docs/HARDWARE.md)。从旧版升级时，请先在托盘中退出并按原版本的方式卸载，接收文件和设置会保留。
+
+如需从源码构建，装好 .NET SDK 10 后，在仓库根目录执行以下命令。
 
 ```powershell
 dotnet build .\app\XiatiaoAirDrop.csproj -c Release
 ```
 
-实际收发还需要协议引擎、无线组件、固件和驱动。资源管理器菜单也需单独构建。请按硬件选择 [MT7925 构建步骤](docs/BUILD.md) 或 [多网卡实验版](docs/BUILD.md#多网卡实验包)。
+从源码构建还需准备协议引擎、无线组件和固件，并单独编译右键菜单。预编译的 MT7925 安装包已包含这些组件，网卡驱动需另行配置。请按硬件选择 [MT7925 构建步骤](docs/BUILD.md) 或 [多网卡实验版](docs/BUILD.md#多网卡实验包)。
 
 ### 旧版下载
 

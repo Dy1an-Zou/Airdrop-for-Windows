@@ -10,7 +10,9 @@
 
 </div>
 
-> **Airdrop for Windows 0.2.19 is available as source only.** It requires a dedicated wireless adapter and a matching experimental driver.
+> **[Download 0.2.19 Setup for Windows x64](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64-Setup.exe)** · [Installation and checksums](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.19)
+>
+> This experimental preview requires a dedicated MT7925 PCIe with the matching r36 driver already configured. It does not install drivers or support the UGREEN CM448.
 
 ## From iPhone to Windows
 
@@ -62,13 +64,17 @@ You need **Windows 11 x64 (build 26100 or later)** and **.NET Desktop Runtime 10
 
 ## Get 0.2.19
 
-The current source is on `main`. Install .NET SDK 10 and run this from the repository root to build the desktop application.
+[Setup EXE](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64-Setup.exe) · [Scripted installation ZIP](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/download/v0.2.19/Airdrop-for-Windows-0.2.19-MT7925-x64.zip) · [Installation, removal and checksums](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.19)
+
+Both downloads contain the same application. Choose one and [check your adapter and driver](docs/HARDWARE.md) first. Exit from the tray and use the previous version's uninstaller before upgrading. Settings and received files are preserved.
+
+To build the desktop application from source, install .NET SDK 10 and run this from the repository root.
 
 ```powershell
 dotnet build .\app\XiatiaoAirDrop.csproj -c Release
 ```
 
-Transfers also require the protocol engine, radio components, firmware and driver. The Explorer command has a separate build step. Follow the [MT7925 build guide](docs/BUILD.md) or the [multi-adapter build guide](docs/BUILD.md#多网卡实验包) for your hardware.
+Source builds also need the protocol engine, radio components, firmware and a separate build of the Explorer command. The MT7925 installer includes these components. Configure the driver separately. Follow the [MT7925 build guide](docs/BUILD.md) or the [multi-adapter build guide](docs/BUILD.md#多网卡实验包) for your hardware.
 
 ### Older downloads
 

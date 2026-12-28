@@ -95,7 +95,7 @@ python .\driver\mt7925\build_driver.py --artifact-dir .\artifacts\kernel --compi
 
 ## 0.2.19 本地构建后的安装与文件右键菜单
 
-0.2.19 仅发布源码。请先按上文生成完整目录。下面以 MT7925 为例，多网卡版把 `$package` 改成 `.\dist\Xiatiao-MultiRadio`，并先核对[驱动、适配器和地区选项](MULTIRADIO.md)。旧版单 EXE 安装器只适用于它固定的旧版载荷。
+[0.2.19 发布页](https://github.com/Dy1an-Zou/Airdrop-for-Windows/releases/tag/v0.2.19)提供 MT7925 x64 安装程序和完整 ZIP。新版安装器的源码和构建入口在 ZIP 的 `source/setup-0.2.19` 目录。自行构建时，请先按上文生成完整目录。下面以 MT7925 为例，多网卡版把 `$package` 改成 `.\dist\Xiatiao-MultiRadio`，并先核对[驱动、适配器和地区选项](MULTIRADIO.md)。仓库中 `app/installer` 的 0.2.5 安装器只支持对应的旧版运行包。
 
 ~~~powershell
 $package = (Resolve-Path .\dist\XiatiaoAirDrop).Path
